@@ -1,0 +1,2697 @@
+From 06b317c93040e6bc8fd912322bf5152638d3b712 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 2 Dec 2026 08:54:40 +0000
+Subject: [PATCH] Add an animated terminal UI to the installer
+
+On an interactive terminal, aifactory-setup.sh now opens with an animated
+TCMB AI Factory splash (a new block-drawn crescent and AI spark mark, used
+by the installer only) and runs its bootstrap steps behind spinners. The
+Python installer continues in the same style: arrow-key menus, inline
+prompts, masked passwords and a live view of the running plan.
+
+While a step runs, command output goes to /var/log/aifactory-setup.log
+(mode 0600); the last line is shown under the spinner and the end of the
+output is printed when a step fails.
+
+Pipes, log files, CI and the platform updater are not terminals and keep
+the plain line output. --plain or AIFACTORY_PLAIN=1 forces it on a
+terminal; AIFACTORY_NO_ANIMATION=1 and NO_COLOR=1 are honoured. The Linux
+console and non-UTF-8 locales get an ASCII version.
+
+InstallPlan.execute() takes an optional observer so the UI can follow
+step progress; a failing observer never stops a plan. Ctrl-C or Ctrl-D at
+a prompt now exits 130 with a message instead of a traceback.
+
+Co-Authored-By: Claude <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01G7Hw5nB5GDrDGUS5GW81ie
+---
+ INSTALL.md                      |  24 +
+ app/installer/cli.py            |  42 +-
+ app/installer/engine.py         |  29 +-
+ app/installer/tui.py            | 946 ++++++++++++++++++++++++++++++++
+ app/installer/ui.py             |  37 ++
+ deploy/aifactory-setup.sh       | 106 +++-
+ deploy/aifactory-tui.sh         | 792 ++++++++++++++++++++++++++
+ deploy/package_offline_patch.py |   1 +
+ tests/test_installer_tui.py     | 468 ++++++++++++++++
+ 9 files changed, 2425 insertions(+), 20 deletions(-)
+ create mode 100644 app/installer/tui.py
+ create mode 100644 deploy/aifactory-tui.sh
+ create mode 100644 tests/test_installer_tui.py
+
+diff --git a/INSTALL.md b/INSTALL.md
+index d050b39..91e4976 100644
+--- a/INSTALL.md
++++ b/INSTALL.md
+@@ -15,6 +15,30 @@ From a verified checkout or extracted release:
+ The menu provides controller, all-in-one, and worker installation plus update,
+ repair, status, backup, restore, and uninstall.
+ 
++### Terminal UI
++
++On an interactive terminal the installer opens with the animated TCMB AI
++Factory splash, then shows arrow-key menus, inline prompts, and one live line
++per running step. While a bootstrap step or an installation plan runs, the
++output of its commands goes to `/var/log/aifactory-setup.log` (mode 0600)
++instead of the screen; the last line is shown under the spinner, and the end
++of the output is printed if a step fails.
++
++Pipes, log files, CI, and the platform updater are not terminals and keep the
++plain line output unchanged. On a terminal:
++
++| Setting | Effect |
++| --- | --- |
++| `--plain` or `AIFACTORY_PLAIN=1` | plain line output, command output on screen |
++| `AIFACTORY_NO_ANIMATION=1` | styled output without motion |
++| `NO_COLOR=1` | same layout without colours |
++| `AIFACTORY_SETUP_LOG=/path` | write the captured command output elsewhere |
++
++`sudo` removes `COLORTERM`, so the 256-colour palette is the usual one; the
++Linux virtual console and non-UTF-8 locales get an ASCII version. Menus also
++accept the option number, and `tab` copies a default into the field to edit
++it.
++
+ The shell bootstrap validates the OS, architecture, root privileges, DNF, and
+ systemd. If subscription-manager is absent, it installs it from configured
+ repositories. If those repositories cannot provide it, a matching
+diff --git a/app/installer/cli.py b/app/installer/cli.py
+index 67dc4a8..424786f 100644
+--- a/app/installer/cli.py
++++ b/app/installer/cli.py
+@@ -25,7 +25,7 @@ from app.installer.models import (
+ from app.installer.platform import CommandRunner, InstallerError
+ from app.installer.progress import ProgressReporter
+ from app.installer.release import prepare_release
+-from app.installer.ui import InstallerUI
++from app.installer.ui import InstallerUI, create_ui
+ from app.installer.update_source import resolve_update_bundle
+ from app.platform_release import (
+     load_platform_release,
+@@ -131,6 +131,11 @@ def _parser() -> argparse.ArgumentParser:
+     )
+     parser.add_argument("--dry-run", action="store_true", help="show and record commands without changing the host")
+     parser.add_argument("--yes", action="store_true", help="accept the displayed plan")
++    parser.add_argument(
++        "--plain",
++        action="store_true",
++        help="plain line output instead of the animated terminal UI",
++    )
+     parser.add_argument("--filesystem-root", default="/", help=argparse.SUPPRESS)
+     commands = parser.add_subparsers(dest="command")
+ 
+@@ -256,11 +261,25 @@ def _execute_plan(plan, ui: InstallerUI, *, assume_yes: bool) -> bool:
+     if not assume_yes and not ui.confirm("Proceed with this plan?", False):
+         ui.write("No changes were made.")
+         return False
+-    plan.execute()
+-    ui.write(f"\n{plan.title} completed successfully.")
++    ui.run_plan(plan)
+     return True
+ 
+ 
++def _install_summary(config: InstallConfig) -> list[tuple[str, str]]:
++    """What the operator needs right after an installation."""
++    rows = [("Role", config.role.value)]
++    if config.installs_controller:
++        rows.append(("Sign in", config.public_url))
++        rows.append(("Administrator", config.admin_username))
++    else:
++        rows.append(("Controller", config.controller_url))
++        rows.append(("Worker", config.worker_name))
++    rows.append(
++        ("Status", f"sudo bash {config.install_root}/current/deploy/aifactory-setup.sh status")
++    )
++    return rows
++
++
+ def _interactive_command(ui: InstallerUI, installed: bool) -> str:
+     options = [
+         ("install", "Install Controller, All-in-one, or Worker"),
+@@ -284,7 +303,18 @@ def main(argv: list[str] | None = None) -> int:
+     os.umask(0o022)
+     parser = _parser()
+     args = parser.parse_args(argv)
+-    ui = InstallerUI()
++    ui = create_ui(plain=args.plain)
++    try:
++        return _run(parser, args, ui)
++    except (KeyboardInterrupt, EOFError):
++        ui.close()
++        ui.write("\nInterrupted. Run aifactory-setup again to continue.")
++        return 130
++    finally:
++        ui.close()
++
++
++def _run(parser: argparse.ArgumentParser, args, ui: InstallerUI) -> int:
+     runner = CommandRunner(dry_run=args.dry_run)
+     engine = InstallerEngine(
+         filesystem_root=Path(args.filesystem_root),
+@@ -329,13 +359,15 @@ def main(argv: list[str] | None = None) -> int:
+                 ui.write(
+                     f"Worker installation artifact published: {published.name}"
+                 )
++            if applied and not args.dry_run:
++                ui.summary("Installation complete", _install_summary(config))
+             return 0
+ 
+         if command == "status":
+             state_root = (
+                 LEGACY.state_root if needs_migration(engine.host_path) else DEFAULT_STATE_ROOT
+             )
+-            ui.write(json.dumps(engine.status(state_root), indent=2))
++            ui.data(json.dumps(engine.status(state_root), indent=2))
+             return 0
+ 
+         if not args.dry_run and recover_interrupted_migration(
+diff --git a/app/installer/engine.py b/app/installer/engine.py
+index f5834f7..71bac97 100644
+--- a/app/installer/engine.py
++++ b/app/installer/engine.py
+@@ -78,6 +78,17 @@ class PlanStep:
+     apply: Callable[[], None]
+ 
+ 
++def _notify(observer: object | None, hook: str, *arguments) -> None:
++    """Tell the UI about plan progress; a drawing error never stops a plan."""
++    callback = getattr(observer, hook, None)
++    if callback is None:
++        return
++    try:
++        callback(*arguments)
++    except Exception:  # noqa: BLE001
++        pass
++
++
+ class InstallPlan:
+     def __init__(
+         self,
+@@ -96,22 +107,36 @@ class InstallPlan:
+     def descriptions(self) -> list[str]:
+         return [step.description for step in self.steps]
+ 
+-    def execute(self) -> None:
++    def execute(self, observer: object | None = None) -> None:
++        """Apply the steps in order.
++
++        ``observer`` is the interactive UI (app/installer/tui.py); it may
++        implement ``step_started``, ``step_finished``, ``step_failed``,
++        ``rollback_started`` and ``rollback_finished``.
++        """
++        total = len(self.steps)
++        index, step = 0, None
+         try:
+             for index, step in enumerate(self.steps):
+-                self.progress.step(index, len(self.steps), step.key, step.description)
++                self.progress.step(index, total, step.key, step.description)
++                _notify(observer, "step_started", index, total, step)
+                 step.apply()
++                _notify(observer, "step_finished", index, total, step)
+         except Exception as exc:
++            _notify(observer, "step_failed", index, total, step, exc)
+             if self.on_failure is not None:
+                 self.progress.rollback(str(exc))
++                _notify(observer, "rollback_started")
+                 try:
+                     self.on_failure()
+                 except Exception as rollback_exc:
++                    _notify(observer, "rollback_finished", False)
+                     # Report the original failure first; a rollback error alone
+                     # hides why the update stopped.
+                     raise InstallerError(
+                         f"{exc}\nAutomatic rollback also failed: {rollback_exc}"
+                     ) from exc
++                _notify(observer, "rollback_finished", True)
+             raise
+ 
+ 
+diff --git a/app/installer/tui.py b/app/installer/tui.py
+new file mode 100644
+index 0000000..7094cee
+--- /dev/null
++++ b/app/installer/tui.py
+@@ -0,0 +1,946 @@
++"""Animated terminal UI for the interactive installer.
++
++``create_ui`` (app/installer/ui.py) picks this class only on a capable
++terminal; automation, pipes and the root updater keep the plain
++:class:`InstallerUI` and its unchanged output. deploy/aifactory-tui.sh draws
++the splash and the bootstrap steps in the same visual language and passes the
++detected colour depth and glyph set on through the environment.
++
++Only the standard library is used: the installer runs before the virtualenv
++exists.
++"""
++
++from __future__ import annotations
++
++import collections
++import os
++import re
++import select
++import sys
++import tempfile
++import textwrap
++import threading
++import time
++from contextlib import contextmanager
++
++from app.installer.ui import InstallerUI
++
++try:  # POSIX terminals only; create_ui falls back to the plain UI otherwise.
++    import termios
++    import tty
++except ImportError:  # pragma: no cover - not reachable on supported hosts
++    termios = None
++    tty = None
++
++
++DEFAULT_LOG = "/var/log/aifactory-setup.log"
++LOG_ENV = "AIFACTORY_SETUP_LOG"
++SPLASH_ENV = "AIFACTORY_TUI_SPLASH"
++
++_PALETTES = {
++    "truecolor": {
++        "brand": "38;2;230;0;57",
++        "gold": "38;2;223;207;138",
++        "ok": "38;2;63;185;80",
++        "warn": "38;2;219;171;9",
++        "muted": "38;2;125;133;144",
++        "glow": "1;38;2;245;200;66",
++    },
++    "256": {
++        "brand": "38;5;160",
++        "gold": "38;5;186",
++        "ok": "38;5;71",
++        "warn": "38;5;178",
++        "muted": "38;5;245",
++        "glow": "1;38;5;221",
++    },
++    "16": {
++        "brand": "31",
++        "gold": "33",
++        "ok": "32",
++        "warn": "33",
++        "muted": "2",
++        "glow": "1;33",
++    },
++    "none": {"brand": "", "gold": "", "ok": "", "warn": "", "muted": "2", "glow": "1"},
++}
++
++_GLYPHS = {
++    "unicode": {
++        "bar": "│",
++        "active": "◆",
++        "done": "◇",
++        "ok": "✓",
++        "fail": "✗",
++        "warn": "▲",
++        "end": "└",
++        "dot": "·",
++        "pointer": "›",
++        "on": "●",
++        "off": "○",
++        "ellipsis": "…",
++        "mask": "•",
++        "cursor": "▏",
++        "fill": "━",
++        "head": "╸",
++        "rest": "─",
++        "spinner": "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏",
++        "move": "↑/↓",
++        "toggle": "←/→",
++        "tagline": "Yapay Zeka Geliştirme Platformu",
++    },
++    "ascii": {
++        "bar": "|",
++        "active": "*",
++        "done": "o",
++        "ok": "+",
++        "fail": "x",
++        "warn": "!",
++        "end": "`",
++        "dot": "-",
++        "pointer": ">",
++        "on": "(*)",
++        "off": "( )",
++        "ellipsis": "...",
++        "mask": "*",
++        "cursor": "_",
++        "fill": "=",
++        "head": ">",
++        "rest": "-",
++        "spinner": "|/-\\",
++        "move": "up/down",
++        "toggle": "left/right",
++        "tagline": "Yapay Zeka Gelistirme Platformu",
++    },
++}
++
++_ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-_]")
++_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
++
++HIDE_CURSOR = "\x1b[?25l"
++SHOW_CURSOR = "\x1b[?25h"
++
++
++def detect_color(environment: dict[str, str] | None = None) -> str:
++    env = os.environ if environment is None else environment
++    forwarded = env.get("AIFACTORY_TUI_COLOR", "")
++    if forwarded in _PALETTES:
++        return forwarded
++    if env.get("NO_COLOR"):
++        return "none"
++    if env.get("COLORTERM", "") in {"truecolor", "24bit"}:
++        return "truecolor"
++    if "256color" in env.get("TERM", ""):
++        return "256"
++    return "16"
++
++
++def detect_glyphs(stream=None, environment: dict[str, str] | None = None) -> str:
++    env = os.environ if environment is None else environment
++    forwarded = env.get("AIFACTORY_TUI_GLYPHS", "")
++    if forwarded in _GLYPHS:
++        return forwarded
++    encoding = (getattr(stream, "encoding", "") or "").lower().replace("-", "")
++    # The Linux virtual console has neither Braille nor most symbols.
++    if encoding == "utf8" and env.get("TERM", "") != "linux":
++        return "unicode"
++    return "ascii"
++
++
++def format_elapsed(seconds: float) -> str:
++    whole = int(seconds)
++    if whole >= 60:
++        return f"{whole // 60}m {whole % 60:02d}s"
++    return f"{whole}s"
++
++
++def clean_output_line(text: str) -> str:
++    """One line of command output, safe to print inside the UI."""
++    text = text.rsplit("\r", 1)[-1]
++    return _CONTROL.sub("", _ANSI.sub("", text)).replace("\t", " ").rstrip()
++
++
++class Style:
++    def __init__(self, color: str, glyphs: str):
++        self.color = color if color in _PALETTES else "none"
++        self.glyph_set = glyphs if glyphs in _GLYPHS else "ascii"
++        self.palette = _PALETTES[self.color]
++        self.glyphs = _GLYPHS[self.glyph_set]
++
++    def paint(self, text: str, *names: str) -> str:
++        codes = []
++        for name in names:
++            code = "1" if name == "bold" else self.palette.get(name, "")
++            if code:
++                codes.append(code)
++        if not codes or not text:
++            return text
++        return f"\x1b[{';'.join(codes)}m{text}\x1b[0m"
++
++    def __getattr__(self, name: str) -> str:
++        try:
++            return self.__dict__["glyphs"][name]
++        except KeyError:
++            raise AttributeError(name) from None
++
++
++class TerminalUI(InstallerUI):
++    """Arrow-key menus, inline prompts and a live view of the running plan."""
++
++    FRAME_SECONDS = 0.08
++
++    def __init__(
++        self,
++        *,
++        stream=None,
++        input_fd: int | None = None,
++        color: str | None = None,
++        glyphs: str | None = None,
++        animate: bool | None = None,
++        show_header: bool | None = None,
++    ):
++        super().__init__(secret_fn=self._secret)
++        self.stream = stream or sys.stdout
++        self.output = self.stream
++        self.style = Style(
++            color or detect_color(), glyphs or detect_glyphs(self.stream)
++        )
++        self.animate = (
++            os.environ.get("AIFACTORY_NO_ANIMATION") != "1"
++            if animate is None
++            else animate
++        )
++        if input_fd is None:
++            try:
++                input_fd = sys.stdin.fileno()
++            except (AttributeError, OSError, ValueError):
++                input_fd = -1
++        self.input_fd = input_fd
++        self.keys = bool(termios) and input_fd >= 0 and os.isatty(input_fd)
++        self.log_path = ""
++        self._cursor_hidden = False
++        if show_header is None:
++            show_header = os.environ.get(SPLASH_ENV) != "1"
++        if show_header:
++            self._header()
++            # A delegated installer continues under this header.
++            os.environ[SPLASH_ENV] = "1"
++
++    # --- drawing -----------------------------------------------------------
++
++    def _emit(self, text: str) -> None:
++        self.stream.write(text)
++        self.stream.flush()
++
++    def _line(self, text: str = "") -> None:
++        self._emit(text + "\n")
++
++    def _columns(self, fd: int | None = None) -> int:
++        try:
++            columns = os.get_terminal_size(
++                self.stream.fileno() if fd is None else fd
++            ).columns
++        except (AttributeError, OSError, ValueError):
++            columns = 80
++        return max(40, columns)
++
++    def _fit(self, text: str, width: int) -> str:
++        if width <= 0:
++            return ""
++        if len(text) <= width:
++            return text
++        ellipsis = self.style.ellipsis
++        return text[: max(0, width - len(ellipsis))] + ellipsis
++
++    def _gutter(self, glyph: str, *colors: str) -> str:
++        return f"  {self.style.paint(glyph, *colors)}  "
++
++    def _bar_prefix(self) -> str:
++        return self._gutter(self.style.bar, "muted")
++
++    def _bar(self, text: str = "") -> None:
++        prefix = self._bar_prefix()
++        self._line(prefix + text if text else prefix.rstrip())
++
++    def _header(self) -> None:
++        paint = self.style.paint
++        self._line()
++        self._line(
++            "  "
++            + paint("TCMB ", "bold")
++            + paint("AI FACTORY", "brand", "bold")
++            + paint(f"  {self.style.dot}  Setup", "muted")
++        )
++        self._line("  " + paint(self.style.tagline, "muted"))
++        self._line()
++
++    def _hide_cursor(self) -> None:
++        self._cursor_hidden = True
++        self._emit(HIDE_CURSOR)
++
++    def _show_cursor(self) -> None:
++        if self._cursor_hidden:
++            self._cursor_hidden = False
++            self._emit(SHOW_CURSOR)
++
++    def _redraw(self, lines: list[str], drawn: int) -> int:
++        """Replace the last ``drawn`` lines with ``lines``."""
++        text = (f"\x1b[{drawn}A" if drawn else "") + "\r\x1b[J"
++        self._emit(text + "".join(line + "\n" for line in lines))
++        return len(lines)
++
++    def _answered(self, label: str, answer: str, *, muted: bool = False) -> str:
++        width = self._columns() - 6
++        label = self._fit(label, width)
++        answer = self._fit(answer, max(8, width - len(label) - 3))
++        paint = self.style.paint
++        return (
++            self._gutter(self.style.done, "muted")
++            + paint(f"{label} {self.style.dot} ", "muted")
++            + (paint(answer, "muted") if muted else answer)
++        )
++
++    def _head(self, label: str) -> str:
++        return self._gutter(self.style.active, "brand") + self.style.paint(
++            self._fit(label, self._columns() - 6), "bold"
++        )
++
++    def _block(self, glyph: str, color: str, text: str) -> None:
++        """A message with its own marker; later lines hang under the bar."""
++        width = self._columns() - 8
++        first = True
++        for paragraph in text.splitlines() or [""]:
++            for line in textwrap.wrap(paragraph, width) or [""]:
++                if first:
++                    self._line(self._gutter(glyph, color) + self.style.paint(line, "bold"))
++                    first = False
++                else:
++                    self._bar(line)
++
++    # --- output ------------------------------------------------------------
++
++    def write(self, message: str = "") -> None:
++        text = str(message)
++        if text.startswith("\n"):
++            self._bar()
++            text = text.lstrip("\n")
++        if text.startswith("ERROR: "):
++            self._bar()
++            self._block(self.style.fail, "brand", text[len("ERROR: "):])
++            if self.log_path:
++                self._bar(self.style.paint(f"Full output: {self.log_path}", "muted"))
++            self._line(self._gutter(self.style.end, "muted").rstrip())
++            return
++        if text.startswith("WARNING: "):
++            self._block(self.style.warn, "warn", text[len("WARNING: "):])
++            return
++        width = self._columns() - 8
++        for paragraph in text.splitlines() or [""]:
++            for line in textwrap.wrap(paragraph, width) or [""]:
++                self._bar(line)
++
++    def data(self, text: str) -> None:
++        # Machine-readable output stays copyable: no gutter, no wrapping.
++        self._line(text)
++
++    def show_plan(self, title: str, lines: list[str]) -> None:
++        self._bar()
++        self._line(self._head(title))
++        self._bar()
++        width = self._columns() - 12
++        digits = len(str(len(lines)))
++        for index, line in enumerate(lines, start=1):
++            number = self.style.paint(str(index).rjust(digits), "muted")
++            self._bar(f"{number}  {self._fit(line, width)}")
++        self._bar()
++
++    def summary(self, title: str, rows: list[tuple[str, str]]) -> None:
++        paint = self.style.paint
++        self._bar()
++        self._line(self._gutter(self.style.active, "gold") + paint(title, "bold"))
++        self._bar()
++        width = max((len(key) for key, _ in rows), default=0)
++        for key, value in rows:
++            self._bar(f"{paint(key.ljust(width), 'muted')}  {value}")
++        self._line(self._gutter(self.style.end, "muted").rstrip())
++
++    def close(self) -> None:
++        self._show_cursor()
++
++    # --- keyboard ----------------------------------------------------------
++
++    @contextmanager
++    def _key_mode(self):
++        saved = termios.tcgetattr(self.input_fd)
++        try:
++            # cbreak keeps ISIG: Ctrl-C still raises KeyboardInterrupt.
++            # TCSANOW keeps keys typed ahead of the prompt.
++            tty.setcbreak(self.input_fd, termios.TCSANOW)
++            self._hide_cursor()
++            yield
++        finally:
++            termios.tcsetattr(self.input_fd, termios.TCSANOW, saved)
++            self._show_cursor()
++
++    def _read_byte(self) -> bytes:
++        data = os.read(self.input_fd, 1)
++        if not data:
++            raise EOFError
++        return data
++
++    def _read_key(self) -> str:
++        data = self._read_byte()
++        if data == b"\x1b":
++            sequence = b""
++            while len(sequence) < 12 and select.select([self.input_fd], [], [], 0.03)[0]:
++                sequence += self._read_byte()
++                if len(sequence) == 1 and sequence not in (b"[", b"O"):
++                    break
++                if len(sequence) >= 2 and (
++                    sequence[:1] == b"O" or 0x40 <= sequence[-1] <= 0x7E
++                ):
++                    break
++            return {
++                b"[A": "up",
++                b"OA": "up",
++                b"[B": "down",
++                b"OB": "down",
++                b"[C": "right",
++                b"OC": "right",
++                b"[D": "left",
++                b"OD": "left",
++                b"[H": "home",
++                b"[F": "end",
++            }.get(sequence, "")
++        if data in (b"\r", b"\n"):
++            return "enter"
++        if data in (b"\x7f", b"\x08"):
++            return "backspace"
++        if data == b"\x03":
++            raise KeyboardInterrupt
++        if data == b"\x04":
++            raise EOFError
++        if data == b"\x15":
++            return "clear"
++        if data == b"\x17":
++            return "word"
++        if data == b"\t":
++            return "tab"
++        first = data[0]
++        extra = 0
++        if first >= 0xF0:
++            extra = 3
++        elif first >= 0xE0:
++            extra = 2
++        elif first >= 0xC0:
++            extra = 1
++        for _ in range(extra):
++            data += self._read_byte()
++        character = data.decode("utf-8", "replace")
++        return character if character.isprintable() else ""
++
++    # --- prompts -----------------------------------------------------------
++
++    def choose(self, title: str, options: list[tuple[str, str]], default: int = 1) -> str:
++        if not self.keys:
++            return super().choose(title, options, default)
++        style = self.style
++        index = min(max(default, 1), len(options)) - 1
++        width = self._columns() - 28
++        hint = f"{style.move} to move, enter to select"
++        drawn = 0
++        with self._key_mode():
++            while True:
++                lines = [self._head(title)]
++                for position, (_, label) in enumerate(options):
++                    selected = position == index
++                    pointer = style.paint(style.pointer, "brand") if selected else " "
++                    number = style.paint(str(position + 1), "muted")
++                    text = self._fit(label, width)
++                    text = style.paint(text, "bold") if selected else text
++                    suffix = (
++                        style.paint(" (recommended)", "muted")
++                        if position == default - 1
++                        else ""
++                    )
++                    lines.append(f"{self._bar_prefix()}{pointer} {number}  {text}{suffix}")
++                lines.append(self._bar_prefix() + style.paint(hint, "muted"))
++                drawn = self._redraw(lines, drawn)
++                key = self._read_key()
++                if key == "enter":
++                    break
++                if key in {"up", "k"}:
++                    index = (index - 1) % len(options)
++                elif key in {"down", "j", "tab"}:
++                    index = (index + 1) % len(options)
++                elif key == "home":
++                    index = 0
++                elif key == "end":
++                    index = len(options) - 1
++                elif key.isdigit() and 1 <= int(key) <= len(options):
++                    index = int(key) - 1
++            self._redraw([self._answered(title, options[index][1])], drawn)
++        return options[index][0]
++
++    def _edit(self, label: str, *, default: str = "", mask: bool = False) -> str:
++        style = self.style
++        buffer: list[str] = []
++        drawn = 0
++        with self._key_mode():
++            while True:
++                room = self._columns() - 9
++                if buffer:
++                    shown = style.mask * len(buffer) if mask else "".join(buffer)
++                    if len(shown) > room:
++                        shown = style.ellipsis + shown[-(room - len(style.ellipsis)):]
++                    field = shown + style.paint(style.cursor, "brand")
++                    hint = "enter to confirm"
++                else:
++                    field = style.paint(style.cursor, "brand") + style.paint(
++                        self._fit(default, room), "muted"
++                    )
++                    hint = (
++                        "enter keeps the default, tab edits it"
++                        if default
++                        else "type a value, enter to confirm"
++                    )
++                drawn = self._redraw(
++                    [
++                        self._head(label),
++                        self._bar_prefix() + field,
++                        self._bar_prefix() + style.paint(hint, "muted"),
++                    ],
++                    drawn,
++                )
++                key = self._read_key()
++                if key == "enter":
++                    break
++                if key == "backspace":
++                    if buffer:
++                        buffer.pop()
++                elif key == "clear":
++                    buffer.clear()
++                elif key == "word":
++                    while buffer and buffer[-1] == " ":
++                        buffer.pop()
++                    while buffer and buffer[-1] != " ":
++                        buffer.pop()
++                elif key == "tab":
++                    if not buffer and default and not mask:
++                        buffer.extend(default)
++                elif len(key) == 1:
++                    buffer.append(key)
++            value = "".join(buffer)
++            if mask:
++                answer, muted = (style.mask * 8 if value else "(empty)"), not value
++            elif value.strip():
++                answer, muted = value.strip(), False
++            else:
++                answer, muted = (default or "(none)"), not default
++            self._redraw([self._answered(label, answer, muted=muted)], drawn)
++        return value
++
++    def ask(self, label: str, default: str = "") -> str:
++        if not self.keys:
++            return super().ask(label, default)
++        return self._edit(label, default=default).strip() or default
++
++    def _secret(self, prompt: str) -> str:
++        if not self.keys:
++            import getpass
++
++            return getpass.getpass(prompt)
++        return self._edit(prompt.strip().rstrip(":"), mask=True)
++
++    def confirm(self, label: str, default: bool = True) -> bool:
++        if not self.keys:
++            return super().confirm(label, default)
++        style = self.style
++        answer = default
++        drawn = 0
++        hint = f"{style.toggle} to change, enter to confirm (y/n)"
++        with self._key_mode():
++            while True:
++                choices = []
++                for value, text in ((True, "Yes"), (False, "No")):
++                    if value == answer:
++                        choices.append(
++                            style.paint(style.on, "brand") + " " + style.paint(text, "bold")
++                        )
++                    else:
++                        choices.append(style.paint(f"{style.off} {text}", "muted"))
++                drawn = self._redraw(
++                    [
++                        self._head(label),
++                        self._bar_prefix() + "   ".join(choices),
++                        self._bar_prefix() + style.paint(hint, "muted"),
++                    ],
++                    drawn,
++                )
++                key = self._read_key().lower()
++                if key == "enter":
++                    break
++                if key == "y":
++                    answer = True
++                    break
++                if key == "n":
++                    answer = False
++                    break
++                if key in {"left", "right", "up", "down", "tab", "h", "l", "j", "k"}:
++                    answer = not answer
++            self._redraw([self._answered(label, "Yes" if answer else "No")], drawn)
++        return answer
++
++    # --- running a plan ----------------------------------------------------
++
++    def _open_log(self):
++        """The setup log that receives command output while a plan runs."""
++        path = os.environ.get(LOG_ENV) or DEFAULT_LOG
++        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
++        try:
++            descriptor = os.open(path, flags, 0o600)
++        except OSError:
++            try:
++                descriptor, path = tempfile.mkstemp(
++                    prefix="aifactory-setup.", suffix=".log"
++                )
++            except OSError:
++                return None
++        self.log_path = path
++        os.environ[LOG_ENV] = path
++        return os.fdopen(descriptor, "ab", buffering=0)
++
++    def run_plan(self, plan) -> None:
++        started = time.monotonic()
++        self._bar()
++        with _LivePlan(self, plan) as live:
++            plan.execute(observer=live)
++        self._bar()
++        self._line(
++            self._gutter(self.style.ok, "ok")
++            + self.style.paint(f"{plan.title} completed successfully", "bold")
++            + self.style.paint(
++                f"  {self.style.dot}  {format_elapsed(time.monotonic() - started)}",
++                "muted",
++            )
++        )
++
++
++class _LivePlan:
++    """Draws the running step of a plan and keeps command output off screen.
++
++    While the plan runs, stdout and stderr of this process (and so of every
++    command it starts) point at a pipe. A reader thread copies the pipe to the
++    setup log and remembers the last lines; a renderer thread animates the
++    current step on the real terminal. Finished steps are printed once and
++    scroll away normally, so the live area is only a few lines high.
++
++    The hooks are called by ``InstallPlan.execute`` on the main thread.
++    """
++
++    LIVE_LINES = 4
++
++    def __init__(self, ui: TerminalUI, plan):
++        self.ui = ui
++        self.style = ui.style
++        self.total = len(plan.steps)
++        self.done = 0
++        self.label = ""
++        self.step_began = 0.0
++        self.started = time.monotonic()
++        self.frame = 0
++        self.drawn = 0
++        self.failed_drawn = False
++        self.rolling_back = False
++        self.lock = threading.RLock()
++        self.stop = threading.Event()
++        self.quiet = threading.Event()
++        self.read_end = -1
++        self.tail: collections.deque[str] = collections.deque(maxlen=200)
++        self.partial = ""
++        self.log = None
++        self.terminal = -1
++        self.saved: tuple[int, int] | None = None
++        self.reader: threading.Thread | None = None
++        self.renderer: threading.Thread | None = None
++
++    # --- terminal and capture ----------------------------------------------
++
++    def __enter__(self) -> "_LivePlan":
++        self.ui.stream.flush()
++        sys.stdout.flush()
++        sys.stderr.flush()
++        self.terminal = os.dup(self.ui.stream.fileno())
++        self.log = self.ui._open_log()
++        try:
++            read_end, write_end = os.pipe()
++            self.saved = (os.dup(1), os.dup(2))
++            os.dup2(write_end, 1)
++            os.dup2(write_end, 2)
++            os.close(write_end)
++        except OSError:
++            # Without the capture the commands simply print as they always did.
++            self.saved = None
++        else:
++            self.read_end = read_end
++            self.reader = threading.Thread(
++                target=self._pump, args=(read_end,), daemon=True
++            )
++            self.reader.start()
++        self._put(HIDE_CURSOR)
++        if self.ui.animate:
++            self.renderer = threading.Thread(target=self._animate, daemon=True)
++            self.renderer.start()
++        return self
++
++    def __exit__(self, exc_type, exc, traceback) -> bool:
++        self.stop.set()
++        if self.renderer is not None:
++            self.renderer.join(timeout=2)
++        if self.saved is not None:
++            try:
++                sys.stdout.flush()
++                sys.stderr.flush()
++            except (OSError, ValueError):
++                pass
++            os.dup2(self.saved[0], 1)
++            os.dup2(self.saved[1], 2)
++            os.close(self.saved[0])
++            os.close(self.saved[1])
++            if self.reader is not None:
++                # A command may have left a child holding the pipe; do not wait.
++                self.reader.join(timeout=2)
++        with self.lock:
++            self._clear()
++            if exc_type is not None and not self.failed_drawn and self.label:
++                interrupted = issubclass(exc_type, KeyboardInterrupt)
++                self._draw_failure(interrupted=interrupted)
++            self._put(SHOW_CURSOR)
++        if self.log is not None:
++            try:
++                self.log.close()
++            except OSError:
++                pass
++        os.close(self.terminal)
++        return False
++
++    def _put(self, text: str) -> None:
++        try:
++            os.write(self.terminal, text.encode("utf-8", "replace"))
++        except OSError:
++            pass
++
++    def _pump(self, read_end: int) -> None:
++        try:
++            while True:
++                if not select.select([read_end], [], [], 0.05)[0]:
++                    self.quiet.set()
++                    continue
++                self.quiet.clear()
++                data = os.read(read_end, 65536)
++                if not data:
++                    break
++                if self.log is not None:
++                    try:
++                        self.log.write(data)
++                    except (OSError, ValueError):
++                        pass
++                self._remember(data.decode("utf-8", "replace"))
++        except OSError:
++            pass
++        finally:
++            self.read_end = -1
++            self.quiet.set()
++            os.close(read_end)
++
++    def _settle(self) -> None:
++        """Wait until the reader has seen everything a finished command wrote."""
++        if self.read_end < 0:
++            return
++        try:
++            sys.stdout.flush()
++            sys.stderr.flush()
++        except (OSError, ValueError):
++            pass
++        deadline = time.monotonic() + 1.0
++        while time.monotonic() < deadline:
++            read_end = self.read_end
++            if read_end < 0:
++                return
++            try:
++                pending = bool(select.select([read_end], [], [], 0)[0])
++            except (OSError, ValueError):
++                return
++            if not pending and self.quiet.is_set():
++                return
++            time.sleep(0.01)
++
++    def _remember(self, text: str) -> None:
++        with self.lock:
++            *lines, self.partial = (self.partial + text).split("\n")
++            for line in lines:
++                line = clean_output_line(line)
++                if line:
++                    self.tail.append(line)
++
++    def _last_line(self) -> str:
++        partial = clean_output_line(self.partial)
++        if partial:
++            return partial
++        return self.tail[-1] if self.tail else ""
++
++    # --- drawing -----------------------------------------------------------
++
++    def _clear(self) -> None:
++        if self.drawn:
++            self._put(f"\x1b[{self.drawn}A\r\x1b[J")
++            self.drawn = 0
++
++    def _permanent(self, line: str) -> None:
++        self._clear()
++        self._put(line + "\n")
++
++    def _progress(self, columns: int) -> str:
++        style = self.style
++        width = max(10, min(36, columns - 40))
++        filled = width * self.done // max(1, self.total)
++        cells = []
++        glow = self.frame % (width + 14) if self.ui.animate else -1
++        for position in range(width):
++            if position < filled:
++                color = "glow" if position in (glow, glow - 1) else "brand"
++                cells.append(style.paint(style.fill, color))
++            elif position == filled and filled:
++                cells.append(style.paint(style.head, "brand"))
++            else:
++                cells.append(style.paint(style.rest, "muted"))
++        counter = f"  {min(self.done + 1, self.total)}/{self.total}"
++        total = style.paint(
++            f"  {style.dot}  {format_elapsed(time.monotonic() - self.started)}", "muted"
++        )
++        return "".join(cells) + counter + total
++
++    def _draw(self) -> None:
++        if not self.label:
++            return
++        style = self.style
++        ui = self.ui
++        columns = ui._columns(self.terminal)
++        prefix = ui._bar_prefix()
++        elapsed = format_elapsed(time.monotonic() - self.step_began)
++        label = ui._fit(self.label, columns - 12 - len(elapsed))
++        if ui.animate:
++            spinner = style.spinner[self.frame % len(style.spinner)]
++            # A highlight travels across the label while the step runs.
++            position = self.frame % (len(label) + 12) - 3
++            start, end = max(0, position), max(0, position + 3)
++            shown = label[:start] + style.paint(label[start:end], "glow") + label[end:]
++        else:
++            spinner = style.dot
++            shown = label
++        marker = "warn" if self.rolling_back else "brand"
++        lines = [
++            f"{prefix}{style.paint(spinner, marker)} {shown}  {style.paint(elapsed, 'muted')}",
++            f"{prefix}  {style.paint(ui._fit(self._last_line(), columns - 10), 'muted')}",
++            prefix.rstrip(),
++            prefix + self._progress(columns),
++        ]
++        text = (f"\x1b[{self.drawn}A" if self.drawn else "") + "\r"
++        self._put(text + "".join(f"\x1b[2K{line}\n" for line in lines))
++        self.drawn = len(lines)
++
++    def _animate(self) -> None:
++        while not self.stop.wait(TerminalUI.FRAME_SECONDS):
++            try:
++                with self.lock:
++                    self.frame += 1
++                    self._draw()
++            except Exception:  # noqa: BLE001 - drawing must never stop an install
++                return
++
++    def _draw_failure(self, *, interrupted: bool = False) -> None:
++        style = self.style
++        ui = self.ui
++        prefix = ui._bar_prefix()
++        elapsed = format_elapsed(time.monotonic() - self.step_began)
++        columns = ui._columns(self.terminal)
++        verdict = "interrupted" if interrupted else "failed"
++        self._permanent(
++            f"{prefix}{style.paint(style.fail, 'warn' if interrupted else 'brand')} "
++            f"{ui._fit(self.label, columns - 30)}  "
++            f"{style.paint(f'{verdict} after {elapsed}', 'muted')}"
++        )
++        self.failed_drawn = True
++        if interrupted:
++            return
++        partial = clean_output_line(self.partial)
++        recent = [*self.tail, *([partial] if partial else [])][-12:]
++        if recent:
++            self._put(prefix.rstrip() + "\n")
++            for line in recent:
++                self._put(
++                    f"{prefix}  {style.paint(ui._fit(line, columns - 10), 'muted')}\n"
++                )
++
++    # --- plan hooks --------------------------------------------------------
++
++    def step_started(self, index: int, total: int, step) -> None:
++        with self.lock:
++            self.total = total
++            self.done = index
++            self.label = step.description
++            self.step_began = time.monotonic()
++            self.tail.clear()
++            self.partial = ""
++            if self.log is not None:
++                try:
++                    self.log.write(f"\n--- {step.description}\n".encode("utf-8"))
++                except (OSError, ValueError):
++                    pass
++            self._draw()
++
++    def step_finished(self, index: int, total: int, step) -> None:
++        style = self.style
++        with self.lock:
++            seconds = time.monotonic() - self.step_began
++            # Instant steps need no timing.
++            elapsed = format_elapsed(seconds) if seconds >= 1 else ""
++            columns = self.ui._columns(self.terminal)
++            self._permanent(
++                f"{self.ui._bar_prefix()}{style.paint(style.ok, 'ok')} "
++                f"{self.ui._fit(step.description, columns - 16)}  "
++                f"{style.paint(elapsed, 'muted')}".rstrip()
++            )
++            self.done = index + 1
++            self.label = ""
++
++    def step_failed(self, index: int, total: int, step, error: BaseException) -> None:
++        # The failed command has exited; its last words may still be in the pipe.
++        self._settle()
++        with self.lock:
++            self._draw_failure()
++            self.label = ""
++
++    def rollback_started(self) -> None:
++        with self.lock:
++            self.rolling_back = True
++            self.label = "Rolling back to the previous release"
++            self.step_began = time.monotonic()
++            self.tail.clear()
++            self.partial = ""
++            self._draw()
++
++    def rollback_finished(self, succeeded: bool) -> None:
++        style = self.style
++        with self.lock:
++            elapsed = format_elapsed(time.monotonic() - self.step_began)
++            if succeeded:
++                marker = style.paint(style.ok, "warn")
++                text = "Rolled back to the previous release"
++            else:
++                marker = style.paint(style.fail, "brand")
++                text = "Automatic rollback failed"
++            self._permanent(
++                f"{self.ui._bar_prefix()}{marker} {text}  {style.paint(elapsed, 'muted')}"
++            )
++            self.label = ""
+diff --git a/app/installer/ui.py b/app/installer/ui.py
+index b6a7682..c8d073b 100644
+--- a/app/installer/ui.py
++++ b/app/installer/ui.py
+@@ -1,6 +1,7 @@
+ from __future__ import annotations
+ 
+ import getpass
++import os
+ import sys
+ from collections.abc import Callable
+ 
+@@ -176,3 +177,39 @@ class InstallerUI:
+         self.write(f"\n{title}")
+         for line in lines:
+             self.write(f"  - {line}")
++
++    def run_plan(self, plan) -> None:
++        plan.execute()
++        self.write(f"\n{plan.title} completed successfully.")
++
++    def data(self, text: str) -> None:
++        """Machine-readable output such as the status JSON."""
++        self.write(text)
++
++    def summary(self, title: str, rows: list[tuple[str, str]]) -> None:
++        """Closing card of the terminal UI; the plain output has none."""
++
++    def close(self) -> None:
++        """Hand the terminal back; nothing to do for the plain output."""
++
++
++def create_ui(*, plain: bool = False) -> InstallerUI:
++    """The animated terminal UI on a capable terminal, else the plain one.
++
++    Pipes, log files, the root updater and ``--plain`` / ``AIFACTORY_PLAIN=1``
++    always get the plain output.
++    """
++    if plain or os.environ.get("AIFACTORY_PLAIN") == "1":
++        return InstallerUI()
++    if os.environ.get("TERM", "dumb") in {"", "dumb", "unknown"}:
++        return InstallerUI()
++    try:
++        if not sys.stdout.isatty():
++            return InstallerUI()
++        from app.installer.tui import TerminalUI, termios
++
++        if termios is None:
++            return InstallerUI()
++        return TerminalUI()
++    except Exception:  # noqa: BLE001 - never let the UI stop an installation
++        return InstallerUI()
+diff --git a/deploy/aifactory-setup.sh b/deploy/aifactory-setup.sh
+index 09b8876..e004ba3 100644
+--- a/deploy/aifactory-setup.sh
++++ b/deploy/aifactory-setup.sh
+@@ -2,15 +2,56 @@
+ # Bootstrap the interactive AI Factory lifecycle installer on Rocky/RHEL 9 or 10.
+ set -Eeuo pipefail
+ 
++SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
++PROJECT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
++
++# On a capable terminal the bootstrap shows the animated TCMB AI Factory
++# splash and runs its steps behind spinners (deploy/aifactory-tui.sh).
++# Everywhere else, and with --plain or AIFACTORY_PLAIN=1, the plain log lines
++# below are printed unchanged.
++AIF_TUI=0
++AIF_STEP_ACTIVE=0
++if [[ -r "${SCRIPT_DIR}/aifactory-tui.sh" ]]; then
++    # shellcheck source=deploy/aifactory-tui.sh
++    source "${SCRIPT_DIR}/aifactory-tui.sh"
++    aif_tui_start "${PROJECT_DIR}" "$@"
++fi
++
+ log() {
+     printf '[aifactory-setup] %s\n' "$*"
+ }
+ 
+ fail() {
+-    printf '[aifactory-setup] ERROR: %s\n' "$*" >&2
++    if [[ "${AIF_TUI}" -eq 1 && "${AIF_STEP_ACTIVE}" -eq 0 ]]; then
++        aif_error "$*"
++    else
++        printf '[aifactory-setup] ERROR: %s\n' "$*" >&2
++    fi
+     exit 1
+ }
+ 
++# Run a command as one named step: behind a spinner in the terminal UI,
++# otherwise after its plain log line (when it has one).
++step() {
++    local label="$1" message="$2"
++    shift 2
++    if [[ "${AIF_TUI}" -eq 1 ]]; then
++        aif_step "${label}" "$@"
++        return 0
++    fi
++    if [[ -n "${message}" ]]; then
++        log "${message}"
++    fi
++    "$@"
++}
++
++# Report a finished check; the plain output has no line for these.
++check() {
++    if [[ "${AIF_TUI}" -eq 1 ]]; then
++        aif_check "$@"
++    fi
++}
++
+ dnf_disable_repositories_option() {
+     local help_text
+     help_text="$(dnf --help 2>&1)" || fail "Could not inspect the installed DNF command."
+@@ -23,6 +64,10 @@ dnf_disable_repositories_option() {
+     fi
+ }
+ 
++if [[ "${AIF_TUI}" -eq 1 ]]; then
++    aif_section "Preparing this host"
++fi
++
+ [[ "$(id -u)" -eq 0 ]] || fail "Run aifactory-setup as root."
+ # Hardened hosts often set a 027/077 root umask; files created here must stay
+ # readable by the service user (secrets are written with explicit modes).
+@@ -54,9 +99,8 @@ esac
+ [[ "${ARCHITECTURE}" == "x86_64" ]] || fail \
+     "Only x86_64 is supported; detected ${ARCHITECTURE}."
+ command -v dnf >/dev/null 2>&1 || fail "DNF is required."
++check "Operating system" "${PRETTY_NAME:-${ID} ${VERSION_ID}} (${ARCHITECTURE})"
+ 
+-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+-PROJECT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+ PROFILE="${DISTRIBUTION_ID}-${MAJOR_VERSION}-x86_64"
+ BOOTSTRAP_RPMS="${PROJECT_DIR}/offline/bootstrap-rpms/${PROFILE}"
+ SYSTEM_RPMS="${PROJECT_DIR}/offline/system-rpms/${PROFILE}"
+@@ -66,10 +110,13 @@ OFFLINE_BUNDLE=0
+ if [[ -f "${OFFLINE_MANIFEST}" ]]; then
+     [[ -d "${SYSTEM_RPMS}" ]] || fail \
+         "The offline bundle has no system RPM repository for ${PROFILE}."
+-    log "Offline bundle detected; verifying and installing from its bundled DNF repository..."
+-    bash "${PROJECT_DIR}/deploy/install_offline_system_packages.sh" "${PROJECT_DIR}"
++    step "Offline system packages" \
++        "Offline bundle detected; verifying and installing from its bundled DNF repository..." \
++        bash "${PROJECT_DIR}/deploy/install_offline_system_packages.sh" "${PROJECT_DIR}"
+     OFFLINE_BUNDLE=1
+     export AIFACTORY_OFFLINE_INSTALL=1
++else
++    check "Installation source" "connected (configured repositories)"
+ fi
+ 
+ install_subscription_manager() {
+@@ -92,10 +139,26 @@ install_subscription_manager() {
+     dnf "${DNF_DISABLE_REPOSITORIES}" install -y "${rpms[@]}"
+ }
+ 
+-install_subscription_manager
++if command -v subscription-manager >/dev/null 2>&1; then
++    check "Subscription manager" "installed"
++else
++    step "Subscription manager" "" install_subscription_manager
++fi
+ 
+ if [[ "${OFFLINE_BUNDLE}" -eq 1 ]] && ! subscription-manager identity >/dev/null 2>&1; then
+-    cat <<'EOF'
++    if [[ "${AIF_TUI}" -eq 1 ]]; then
++        aif_notice "Register this VM, then run setup again" \
++            "subscription-manager was installed successfully. Register this VM" \
++            "with Satellite/Foreman now, for example with your organization and" \
++            "activation key, then rerun:" \
++            "" \
++            "    bash deploy/aifactory-setup.sh" \
++            "" \
++            "All remaining operating-system packages will be installed from the" \
++            "repositories enabled by that registration."
++        exit 0
++    fi
++    cat <<'EOF_NOTICE'
+ 
+ [aifactory-setup] subscription-manager was installed successfully.
+ [aifactory-setup] Register this VM with Satellite/Foreman now, for example with your
+@@ -105,26 +168,43 @@ if [[ "${OFFLINE_BUNDLE}" -eq 1 ]] && ! subscription-manager identity >/dev/null
+ 
+ [aifactory-setup] All remaining operating-system packages will be installed from
+ [aifactory-setup] the repositories enabled by that registration.
+-EOF
++EOF_NOTICE
+     exit 0
+ fi
+ if [[ "${OFFLINE_BUNDLE}" -eq 1 ]]; then
+-    log "Satellite/Foreman registration detected; configured repositories will provide remaining system packages."
++    if [[ "${AIF_TUI}" -eq 1 ]]; then
++        aif_check "Satellite/Foreman" "registered; repositories provide the remaining packages"
++    else
++        log "Satellite/Foreman registration detected; configured repositories will provide remaining system packages."
++    fi
+ fi
+ 
+-if [[ ! -x "${PYTHON_BIN}" ]]; then
+-    log "Installing ${PYTHON_PACKAGES[*]} from configured repositories..."
++install_python() {
+     dnf install -y "${PYTHON_PACKAGES[@]}" || fail \
+         "Configured repositories could not install ${PYTHON_PACKAGES[*]}. Register this VM with Satellite/Foreman, confirm its BaseOS/AppStream repositories are enabled, and rerun setup."
++}
++
++if [[ ! -x "${PYTHON_BIN}" ]]; then
++    step "Python runtime" \
++        "Installing ${PYTHON_PACKAGES[*]} from configured repositories..." \
++        install_python
++else
++    check "Python runtime" "${PYTHON_BIN}"
+ fi
+ 
+ if [[ "${OFFLINE_BUNDLE}" -eq 1 ]]; then
+-    log "Verifying the complete offline artifact manifest..."
+-    "${PYTHON_BIN}" "${PROJECT_DIR}/deploy/package_offline.py" \
++    step "Offline artifact manifest" \
++        "Verifying the complete offline artifact manifest..." \
++        "${PYTHON_BIN}" "${PROJECT_DIR}/deploy/package_offline.py" \
+         --verify "${PROJECT_DIR}" \
+         --check-runtime
+ fi
+ 
++if [[ "${AIF_TUI}" -eq 1 ]]; then
++    aif_bar
++    aif_tui_finish
++fi
++
+ export PYTHONPATH="${PROJECT_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
+ # Subprocesses that switch to the service user must not inherit an inaccessible
+ # working directory such as /root/aifactory-worker.
+diff --git a/deploy/aifactory-tui.sh b/deploy/aifactory-tui.sh
+new file mode 100644
+index 0000000..8af2860
+--- /dev/null
++++ b/deploy/aifactory-tui.sh
+@@ -0,0 +1,792 @@
++#!/usr/bin/env bash
++# Terminal UI for aifactory-setup.sh: the animated TCMB AI Factory splash,
++# spinners for long steps and readable failures.
++#
++# This file is sourced, never executed. It only draws when stdout is a capable
++# terminal; otherwise aifactory-setup.sh keeps printing its plain
++# "[aifactory-setup] ..." lines (automation, the root updater, CI and log
++# files see exactly the output they always did).
++#
++#   --plain / AIFACTORY_PLAIN=1     force the plain output
++#   AIFACTORY_NO_ANIMATION=1        keep the styled output, skip all motion
++#   NO_COLOR=1                      keep the layout, drop the colours
++#
++# While a step runs, its command output goes to the setup log instead of the
++# screen; the last line is shown under the spinner and the tail is printed if
++# the step fails.
++
++AIF_TUI=0
++# Read by fail() in aifactory-setup.sh.
++# shellcheck disable=SC2034
++AIF_STEP_ACTIVE=0
++AIF_GLYPHS=ascii
++AIF_COLOR=none
++AIF_ANIMATE=1
++AIF_COLS=80
++AIF_ROWS=24
++AIF_TTY=1
++AIF_LOG=""
++AIF_SPINNER_PID=""
++AIF_STEP_LABEL=""
++AIF_STEP_STARTED=0
++AIF_STEP_LOG_OFFSET=0
++AIF_ERROR_SHOWN=0
++AIF_CURSOR_HIDDEN=0
++
++# The installer mark: a crescent with an AI spark, drawn as 32x28 pixels. Two
++# pixels share one terminal cell through the half-block characters.
++#   r crescent   s spark   w spark core   m small spark
++AIF_LOGO_PIXELS=(
++    "...........rrrrrrr.............."
++    "........rrrrrrr................."
++    ".......rrrrrr...............m..."
++    ".....rrrrrrr...............mmm.."
++    "....rrrrrrr.................m..."
++    "....rrrrrr......................"
++    "...rrrrrrr............s........."
++    "..rrrrrrr.............s........."
++    "..rrrrrrr............sss........"
++    "..rrrrrr.............sss........"
++    ".rrrrrrr...........sssssss......"
++    ".rrrrrrr.........ssssswsssss...."
++    ".rrrrrrr...........sssssss......"
++    ".rrrrrrr.............sss........"
++    ".rrrrrrr.............sss........"
++    ".rrrrrrrr.............s........."
++    ".rrrrrrrr.............s........."
++    ".rrrrrrrr......................."
++    "..rrrrrrrr......................"
++    "..rrrrrrrrr....................."
++    "..rrrrrrrrrr...................."
++    "...rrrrrrrrrr..................."
++    "....rrrrrrrrrrr................."
++    "....rrrrrrrrrrrrr.....rrrr......"
++    ".....rrrrrrrrrrrrrrrrrrrr......."
++    ".......rrrrrrrrrrrrrrrr........."
++    "........rrrrrrrrrrrrrr.........."
++    "...........rrrrrrrr............."
++)
++# The animation frame (0-9, then a-z) at which each pixel is drawn: the
++# crescent is swept from its upper horn to its lower one, then the sparks
++# open from their centres.
++AIF_LOGO_ORDER=(
++    "...........2111100.............."
++    "........3222111................."
++    ".......332222...............o..."
++    ".....3333322...............ono.."
++    "....4433332.................o..."
++    "....444333......................"
++    "...4444433............l........."
++    "..5554444.............k........."
++    "..5555444............jjj........"
++    "..555555.............ihi........"
++    ".6665555...........jihghij......"
++    ".6666665.........lkjhgfghjkl...."
++    ".6666666...........jihghij......"
++    ".7766666.............ihi........"
++    ".7777777.............jjj........"
++    ".77777778.............k........."
++    ".77788888.............l........."
++    ".88888889......................."
++    "..88889999......................"
++    "..8889999aa....................."
++    "..899999aaab...................."
++    "...9999aaabbb..................."
++    "....99aaaabbccc................."
++    "....9aaaabbbcccdd.....ffgg......"
++    ".....aaabbbbcccddeeeeffff......."
++    ".......abbbbcccdddeeeff........."
++    "........bbbccccdddeeee.........."
++    "...........ccccddde............."
++)
++AIF_LOGO_WIDTH=32
++AIF_LOGO_ROWS=14
++AIF_LOGO_LAST_FRAME=24
++AIF_LOGO_SETTLED=1000
++
++# "TCMB" and "AI FACTORY" in a 3x5 pixel font, again two pixels per cell.
++AIF_WORD_TCMB=(
++    "▀█▀ █▀▀ █▄ ▄█ █▀▄"
++    " █  █   █ ▀ █ █▀▄"
++    " ▀  ▀▀▀ ▀   ▀ ▀▀ "
++)
++AIF_WORD_FACTORY=(
++    "█▀█ █    █▀▀ █▀█ █▀▀ ▀█▀ █▀█ █▀▄ █ █"
++    "█▀█ █    █▀  █▀█ █    █  █ █ █▀▄  █ "
++    "▀ ▀ ▀    ▀   ▀ ▀ ▀▀▀  ▀  ▀▀▀ ▀ ▀  ▀ "
++)
++AIF_PANEL_WIDTH=36
++AIF_TAGLINE="Yapay Zeka Geliştirme Platformu"
++AIF_TAGLINE_ASCII="Yapay Zeka Gelistirme Platformu"
++
++aif_put() {
++    printf '%s' "$*" 1>&"${AIF_TTY}"
++}
++
++aif_line() {
++    printf '%s\n' "$*" 1>&"${AIF_TTY}"
++}
++
++aif_pause() {
++    if [[ "${AIF_ANIMATE}" -eq 1 ]]; then
++        sleep "$1"
++    fi
++}
++
++aif_hide_cursor() {
++    AIF_CURSOR_HIDDEN=1
++    aif_put $'\e[?25l'
++}
++
++aif_show_cursor() {
++    if [[ "${AIF_CURSOR_HIDDEN}" -eq 1 ]]; then
++        AIF_CURSOR_HIDDEN=0
++        aif_put $'\e[?25h'
++    fi
++}
++
++# Decide whether this terminal gets the animated UI. Returns non-zero for the
++# plain output.
++aif_tui_detect() {
++    local argument charmap colors
++    for argument in "$@"; do
++        if [[ "${argument}" == "--plain" ]]; then
++            return 1
++        fi
++    done
++    if [[ "${AIFACTORY_PLAIN:-0}" == "1" ]]; then
++        return 1
++    fi
++    if [[ ! -t 1 || ! -t 2 ]]; then
++        return 1
++    fi
++    case "${TERM:-dumb}" in
++        dumb|unknown) return 1 ;;
++    esac
++
++    # sudo drops COLORTERM, so most runs use the 256-colour palette.
++    if [[ -n "${NO_COLOR:-}" ]]; then
++        AIF_COLOR=none
++    elif [[ "${COLORTERM:-}" == "truecolor" || "${COLORTERM:-}" == "24bit" ]]; then
++        AIF_COLOR=truecolor
++    else
++        colors="$(tput colors 2>/dev/null || true)"
++        if [[ "${TERM}" == *256color* ]] || [[ "${colors}" =~ ^[0-9]+$ && "${colors}" -ge 256 ]]; then
++            AIF_COLOR=256
++        else
++            AIF_COLOR=16
++        fi
++    fi
++
++    # The Linux virtual console has neither Braille nor most symbols.
++    charmap="$(locale charmap 2>/dev/null || true)"
++    if [[ "${charmap}" == "UTF-8" && "${TERM}" != "linux" ]]; then
++        AIF_GLYPHS=unicode
++    else
++        AIF_GLYPHS=ascii
++    fi
++
++    if [[ "${AIFACTORY_NO_ANIMATION:-0}" == "1" ]]; then
++        AIF_ANIMATE=0
++    fi
++    return 0
++}
++
++aif_measure() {
++    local size
++    size="$(stty size 2>/dev/null <&"${AIF_TTY}" || true)"
++    if [[ "${size}" =~ ^([0-9]+)\ ([0-9]+)$ ]] \
++        && [[ "${BASH_REMATCH[1]}" -gt 0 && "${BASH_REMATCH[2]}" -gt 0 ]]; then
++        AIF_ROWS="${BASH_REMATCH[1]}"
++        AIF_COLS="${BASH_REMATCH[2]}"
++    else
++        AIF_ROWS="${LINES:-24}"
++        AIF_COLS="${COLUMNS:-80}"
++    fi
++}
++
++aif_palette() {
++    local esc=$'\e'
++    C_RESET="${esc}[0m"
++    C_BOLD="${esc}[1m"
++    case "${AIF_COLOR}" in
++        truecolor)
++            C_BRAND="${esc}[38;2;230;0;57m"
++            C_GOLD="${esc}[38;2;223;207;138m"
++            C_OK="${esc}[38;2;63;185;80m"
++            C_WARN="${esc}[38;2;219;171;9m"
++            C_MUTED="${esc}[38;2;125;133;144m"
++            C_GLOW="${esc}[1;38;2;245;200;66m"
++            ;;
++        256)
++            C_BRAND="${esc}[38;5;160m"
++            C_GOLD="${esc}[38;5;186m"
++            C_OK="${esc}[38;5;71m"
++            C_WARN="${esc}[38;5;178m"
++            C_MUTED="${esc}[38;5;245m"
++            C_GLOW="${esc}[1;38;5;221m"
++            ;;
++        16)
++            C_BRAND="${esc}[31m"
++            C_GOLD="${esc}[33m"
++            C_OK="${esc}[32m"
++            C_WARN="${esc}[33m"
++            C_MUTED="${esc}[2m"
++            C_GLOW="${esc}[1;33m"
++            ;;
++        *)
++            C_BRAND=""
++            C_GOLD=""
++            C_OK=""
++            C_WARN=""
++            C_MUTED="${esc}[2m"
++            C_GLOW="${esc}[1m"
++            ;;
++    esac
++    if [[ "${AIF_GLYPHS}" == "unicode" ]]; then
++        G_BAR="│"
++        G_ACTIVE="◆"
++        G_OK="✓"
++        G_FAIL="✗"
++        G_WARN="▲"
++        G_END="└"
++        G_DOT="·"
++        G_RULE="─"
++        G_ELLIPSIS="…"
++        AIF_SPINNER_FRAMES=("⠋" "⠙" "⠹" "⠸" "⠼" "⠴" "⠦" "⠧" "⠇" "⠏")
++    else
++        G_BAR="|"
++        G_ACTIVE="*"
++        G_OK="+"
++        G_FAIL="x"
++        G_WARN="!"
++        G_END="\`"
++        G_DOT="-"
++        G_RULE="-"
++        G_ELLIPSIS="..."
++        AIF_SPINNER_FRAMES=("|" "/" "-" "\\")
++        AIF_TAGLINE="${AIF_TAGLINE_ASCII}"
++    fi
++}
++
++aif_log_open() {
++    local candidate="${AIFACTORY_SETUP_LOG:-/var/log/aifactory-setup.log}"
++    if ! (umask 077; : >>"${candidate}") 2>/dev/null; then
++        candidate="$(mktemp --suffix=.log "${TMPDIR:-/tmp}/aifactory-setup.XXXXXX")"
++    fi
++    AIF_LOG="${candidate}"
++    export AIFACTORY_SETUP_LOG="${AIF_LOG}"
++    printf '\n===== aifactory-setup %s =====\n' "$(date '+%Y-%m-%d %H:%M:%S %z')" >>"${AIF_LOG}"
++}
++
++# --- emblem -----------------------------------------------------------------
++
++# Sets AIF_PX to the SGR foreground parameters of one emblem pixel at the
++# given animation frame, or to "" while the pixel is not drawn yet.
++# Arguments: class order x y frame
++aif_logo_pixel() {
++    local class="$1" age=$(( $5 - $2 )) shade=$(( $3 + $4 ))
++    AIF_PX=""
++    if [[ "${class}" == "." ]] || (( age < 0 )); then
++        return 0
++    fi
++    # A pixel is drawn white, then pink, before it settles: the glowing tip
++    # of the stroke.
++    case "${AIF_COLOR}:${age}" in
++        none:*) AIF_PX="39"; return 0 ;;
++        truecolor:0) AIF_PX="38;2;255;224;130"; return 0 ;;
++        truecolor:1) AIF_PX="38;2;255;130;160"; return 0 ;;
++        256:0) AIF_PX="38;5;222"; return 0 ;;
++        256:1) AIF_PX="38;5;211"; return 0 ;;
++        16:0) AIF_PX="93"; return 0 ;;
++    esac
++    case "${AIF_COLOR}:${class}" in
++        truecolor:r) AIF_PX="38;2;$(( 238 - shade ));0;$(( 58 - shade / 4 ))" ;;
++        truecolor:w) AIF_PX="38;2;255;240;176" ;;
++        truecolor:*) AIF_PX="38;2;240;180;41" ;;
++        256:r) AIF_PX="38;5;160" ;;
++        256:w) AIF_PX="38;5;229" ;;
++        256:*) AIF_PX="38;5;214" ;;
++        16:r) AIF_PX="31" ;;
++        16:w) AIF_PX="93" ;;
++        *) AIF_PX="33" ;;
++    esac
++}
++
++# Sets AIF_CELL to one terminal cell of the emblem (two stacked pixels).
++# Arguments: column row frame
++aif_logo_cell() {
++    local x="$1" row="$2" frame="$3" top bottom background
++    local upper=$(( row * 2 )) lower=$(( row * 2 + 1 ))
++    aif_logo_pixel "${AIF_LOGO_PIXELS[upper]:x:1}" \
++        "${AIF_LOGO_FRAME[upper * AIF_LOGO_WIDTH + x]}" "${x}" "${upper}" "${frame}"
++    top="${AIF_PX}"
++    aif_logo_pixel "${AIF_LOGO_PIXELS[lower]:x:1}" \
++        "${AIF_LOGO_FRAME[lower * AIF_LOGO_WIDTH + x]}" "${x}" "${lower}" "${frame}"
++    bottom="${AIF_PX}"
++    if [[ -z "${top}" && -z "${bottom}" ]]; then
++        AIF_CELL=$'\e[0m '
++    elif [[ -z "${bottom}" ]]; then
++        AIF_CELL=$'\e[0;'"${top}m▀"
++    elif [[ -z "${top}" ]]; then
++        AIF_CELL=$'\e[0;'"${bottom}m▄"
++    elif [[ "${top}" == "${bottom}" ]]; then
++        AIF_CELL=$'\e[0;'"${top}m█"
++    else
++        if [[ "${bottom}" == 38\;* ]]; then
++            background="48;${bottom#38;}"
++        else
++            background="$(( bottom + 10 ))"
++        fi
++        AIF_CELL=$'\e[0;'"${top};${background}m▀"
++    fi
++}
++
++# Decode AIF_LOGO_ORDER into AIF_LOGO_FRAME (one integer per pixel).
++aif_logo_prepare() {
++    local alphabet="0123456789abcdefghijklmnopqrstuvwxyz" x y line character prefix
++    AIF_LOGO_FRAME=()
++    for (( y = 0; y < AIF_LOGO_ROWS * 2; y++ )); do
++        line="${AIF_LOGO_ORDER[y]}"
++        for (( x = 0; x < AIF_LOGO_WIDTH; x++ )); do
++            character="${line:x:1}"
++            if [[ "${character}" == "." ]]; then
++                AIF_LOGO_FRAME+=(9999)
++            else
++                prefix="${alphabet%%"${character}"*}"
++                AIF_LOGO_FRAME+=("${#prefix}")
++            fi
++        done
++    done
++}
++
++# Sets AIF_ROW to one finished emblem row.
++aif_logo_row() {
++    local row="$1" x
++    AIF_ROW=""
++    for (( x = 0; x < AIF_LOGO_WIDTH; x++ )); do
++        aif_logo_cell "${x}" "${row}" "${AIF_LOGO_SETTLED}"
++        AIF_ROW+="${AIF_CELL}"
++    done
++    AIF_ROW+="${C_RESET}"
++}
++
++# --- splash -----------------------------------------------------------------
++
++# Sets AIF_PANEL to the line next to the emblem at the given emblem row.
++aif_splash_panel_line() {
++    local row="$1" rule
++    case "${row}" in
++        1|2|3) AIF_PANEL="${C_BOLD}${AIF_WORD_TCMB[row - 1]}${C_RESET}" ;;
++        5|6|7) AIF_PANEL="${C_BRAND}${AIF_WORD_FACTORY[row - 5]}${C_RESET}" ;;
++        9) AIF_PANEL="${AIF_TAGLINE}" ;;
++        10)
++            printf -v rule '%*s' "${AIF_PANEL_WIDTH}" ''
++            AIF_PANEL="${C_GOLD}${rule// /${G_RULE}}${C_RESET}"
++            ;;
++        11) AIF_PANEL="${C_MUTED}${AIF_SPLASH_INFO}${C_RESET}" ;;
++        *) AIF_PANEL="" ;;
++    esac
++}
++
++aif_splash_full_static() {
++    local row
++    aif_line ""
++    for (( row = 0; row < AIF_LOGO_ROWS; row++ )); do
++        aif_logo_row "${row}"
++        aif_splash_panel_line "${row}"
++        aif_line "   ${AIF_ROW}    ${AIF_PANEL}"
++    done
++    aif_line ""
++}
++
++# Draw text at an emblem row and a screen column; the cursor rests on the
++# line below the splash between frames.
++aif_splash_at() {
++    AIF_FRAME+=$'\e7\e['"$(( AIF_LOGO_ROWS + 1 - $1 ))"$'A\e['"$2"$'G'"$3"$'\e8'
++}
++
++# Reveal a word from the left with a bright leading edge.
++# Arguments: row column text colour revealed-columns
++aif_splash_word() {
++    local row="$1" column="$2" text="$3" colour="$4" revealed="$5" settled
++    if (( revealed <= 0 )); then
++        return 0
++    fi
++    if (( revealed >= ${#text} + 2 )); then
++        aif_splash_at "${row}" "${column}" "${colour}${text}${C_RESET}"
++        return 0
++    fi
++    settled=$(( revealed > 2 ? revealed - 2 : 0 ))
++    aif_splash_at "${row}" "${column}" \
++        "${colour}${text:0:settled}${C_GLOW}${text:settled:revealed - settled}${C_RESET}"
++}
++
++aif_splash_full_animated() {
++    local -a bucket=()
++    local x row pixel frame index delta entry line column=40 shown ramp rule
++    local -a fade=("38;5;238" "38;5;241" "38;5;244" "38;5;248")
++
++    # Which cells change at which frame: a pixel is redrawn when it appears
++    # and for the two frames it takes to settle.
++    for (( row = 0; row < AIF_LOGO_ROWS; row++ )); do
++        for (( x = 0; x < AIF_LOGO_WIDTH; x++ )); do
++            for pixel in $(( row * 2 )) $(( row * 2 + 1 )); do
++                frame="${AIF_LOGO_FRAME[pixel * AIF_LOGO_WIDTH + x]}"
++                if (( frame < 9999 )); then
++                    for delta in 0 1 2; do
++                        index=$(( frame + delta ))
++                        bucket[index]+="${x}:${row} "
++                    done
++                fi
++            done
++        done
++    done
++
++    aif_hide_cursor
++    for (( row = 0; row < AIF_LOGO_ROWS + 2; row++ )); do
++        aif_line ""
++    done
++    for (( frame = 0; frame <= AIF_LOGO_LAST_FRAME + 5; frame++ )); do
++        AIF_FRAME=""
++        for entry in ${bucket[frame]:-}; do
++            x="${entry%%:*}"
++            row="${entry##*:}"
++            aif_logo_cell "${x}" "${row}" "${frame}"
++            aif_splash_at "${row}" "$(( 4 + x ))" "${AIF_CELL}"
++        done
++        if (( frame >= 3 && frame <= 13 )); then
++            for line in 0 1 2; do
++                aif_splash_word "$(( 1 + line ))" "${column}" "${AIF_WORD_TCMB[line]}" \
++                    "${C_BOLD}" "$(( (frame - 3) * 2 ))"
++            done
++        fi
++        if (( frame >= 8 && frame <= 21 )); then
++            for line in 0 1 2; do
++                aif_splash_word "$(( 5 + line ))" "${column}" "${AIF_WORD_FACTORY[line]}" \
++                    "${C_BRAND}" "$(( (frame - 8) * 3 ))"
++            done
++        fi
++        if (( frame >= 19 && frame <= 23 )); then
++            if (( frame == 23 )) || [[ "${AIF_COLOR}" != "truecolor" && "${AIF_COLOR}" != "256" ]]; then
++                ramp="${C_RESET}"
++            else
++                ramp=$'\e['"${fade[frame - 19]}m"
++            fi
++            aif_splash_at 9 "${column}" "${ramp}${AIF_TAGLINE}${C_RESET}"
++        fi
++        if (( frame >= 22 && frame <= 27 )); then
++            shown=$(( (frame - 21) * 6 ))
++            printf -v rule '%*s' "${shown}" ''
++            aif_splash_at 10 "${column}" "${C_GOLD}${rule// /${G_RULE}}${C_RESET}"
++        fi
++        if (( frame == 28 )); then
++            aif_splash_at 11 "${column}" "${C_MUTED}${AIF_SPLASH_INFO}${C_RESET}"
++        fi
++        aif_put "${AIF_FRAME}"
++        sleep 0.022
++    done
++    aif_show_cursor
++}
++
++aif_splash_wordmark() {
++    local line
++    aif_line ""
++    for line in "${AIF_WORD_TCMB[@]}"; do
++        aif_line "  ${C_BOLD}${line}${C_RESET}"
++    done
++    aif_line ""
++    for line in "${AIF_WORD_FACTORY[@]}"; do
++        aif_line "  ${C_BRAND}${line}${C_RESET}"
++    done
++    aif_line ""
++    aif_line "  ${AIF_TAGLINE}"
++    aif_line "  ${C_MUTED}${AIF_SPLASH_INFO}${C_RESET}"
++    aif_line ""
++}
++
++aif_splash_text() {
++    aif_line ""
++    aif_line "  ${C_BOLD}TCMB ${C_BRAND}AI FACTORY${C_RESET}"
++    aif_line "  ${AIF_TAGLINE}"
++    aif_line "  ${C_MUTED}${AIF_SPLASH_INFO}${C_RESET}"
++    aif_line ""
++}
++
++# Arguments: project directory, then the installer arguments.
++aif_splash() {
++    local project_dir="$1" version="" argument animate="${AIF_ANIMATE}"
++    shift
++    if [[ -r "${project_dir}/app/__init__.py" ]]; then
++        version="$(sed -n "s/^__version__ *= *[\"']\([^\"']*\)[\"'].*/\1/p" \
++            "${project_dir}/app/__init__.py" | head -n 1)"
++    fi
++    AIF_SPLASH_INFO="Setup"
++    if [[ -n "${version}" ]]; then
++        AIF_SPLASH_INFO+=" ${G_DOT} v${version}"
++    fi
++    AIF_SPLASH_INFO+=" ${G_DOT} $(hostname 2>/dev/null || printf 'localhost')"
++    AIF_SPLASH_INFO="${AIF_SPLASH_INFO:0:AIF_PANEL_WIDTH}"
++    # A status query should answer at once.
++    for argument in "$@"; do
++        if [[ "${argument}" == "status" ]]; then
++            animate=0
++        fi
++    done
++
++    if [[ "${AIF_GLYPHS}" != "unicode" || "${AIF_COLS}" -lt 40 ]]; then
++        aif_splash_text
++    elif [[ "${AIF_COLS}" -lt 78 || "${AIF_ROWS}" -lt 22 ]]; then
++        aif_splash_wordmark
++    else
++        aif_logo_prepare
++        if [[ "${animate}" -eq 1 ]]; then
++            aif_splash_full_animated
++        else
++            aif_splash_full_static
++        fi
++    fi
++}
++
++# --- sections, checks and steps ----------------------------------------------
++
++aif_section() {
++    aif_line "  ${C_BRAND}${G_ACTIVE}${C_RESET}  ${C_BOLD}$*${C_RESET}"
++    aif_line "  ${C_MUTED}${G_BAR}${C_RESET}"
++}
++
++aif_bar() {
++    aif_line "  ${C_MUTED}${G_BAR}${C_RESET}${1:+  $1}"
++}
++
++# Sets AIF_FITTED to text shortened to a number of columns.
++aif_fit() {
++    local text="$1" width="$2"
++    if (( width < 1 )); then
++        AIF_FITTED=""
++    elif (( ${#text} > width )); then
++        AIF_FITTED="${text:0:width - ${#G_ELLIPSIS}}${G_ELLIPSIS}"
++    else
++        AIF_FITTED="${text}"
++    fi
++}
++
++# A finished item: label and what was found.
++aif_check() {
++    local label="$1" detail="${2:-}" padded
++    printf -v padded '%-26s' "${label}"
++    aif_fit "${detail}" "$(( AIF_COLS - 36 ))"
++    aif_line "  ${C_MUTED}${G_BAR}${C_RESET}  ${C_OK}${G_OK}${C_RESET} ${padded} ${C_MUTED}${AIF_FITTED}${C_RESET}"
++    aif_pause 0.05
++}
++
++aif_elapsed() {
++    local seconds="$1"
++    if (( seconds >= 60 )); then
++        printf -v AIF_ELAPSED '%dm %02ds' "$(( seconds / 60 ))" "$(( seconds % 60 ))"
++    else
++        AIF_ELAPSED="${seconds}s"
++    fi
++}
++
++aif_spinner_start() {
++    local label="$1"
++    AIF_STEP_LABEL="${label}"
++    AIF_STEP_STARTED="${SECONDS}"
++    AIF_STEP_LOG_OFFSET="$(wc -c <"${AIF_LOG}" 2>/dev/null || printf '0')"
++    printf '\n--- %s\n' "${label}" >>"${AIF_LOG}"
++    aif_measure
++    if [[ "${AIF_ANIMATE}" -eq 0 ]]; then
++        aif_put "  ${C_MUTED}${G_BAR}${C_RESET}  ${C_BRAND}${G_DOT}${C_RESET} ${label}${G_ELLIPSIS}"
++        return 0
++    fi
++    aif_hide_cursor
++    (
++        trap 'exit 0' TERM
++        frame=0
++        detail=""
++        width=$(( AIF_COLS - 12 ))
++        (( width < 20 )) && width=20
++        count="${#AIF_SPINNER_FRAMES[@]}"
++        length="${#label}"
++        while :; do
++            aif_elapsed "$(( SECONDS - AIF_STEP_STARTED ))"
++            # A highlight travels across the label while the step runs.
++            position=$(( (frame % (length + 12)) - 3 ))
++            from=$(( position < 0 ? 0 : position ))
++            to=$(( position + 3 < 0 ? 0 : position + 3 ))
++            shimmer="${label:0:from}${C_GLOW}${label:from:to - from}${C_RESET}${label:to}"
++            if (( frame % 4 == 0 )); then
++                detail="$(tail -c 2048 "${AIF_LOG}" 2>/dev/null | tail -n 1 || true)"
++                detail="${detail##*$'\r'}"
++                detail="${detail//[^[:print:]]/}"
++                if [[ "${detail}" == "--- ${label}" ]]; then
++                    detail=""
++                fi
++                detail="${detail:0:width}"
++            fi
++            printf '\r\e[2K  %s%s%s  %s%s%s %s  %s%s%s\n\e[2K  %s%s%s    %s%s%s\e[1A\r' \
++                "${C_MUTED}" "${G_BAR}" "${C_RESET}" \
++                "${C_BRAND}" "${AIF_SPINNER_FRAMES[frame % count]}" "${C_RESET}" \
++                "${shimmer}" \
++                "${C_MUTED}" "${AIF_ELAPSED}" "${C_RESET}" \
++                "${C_MUTED}" "${G_BAR}" "${C_RESET}" \
++                "${C_MUTED}" "${detail}" "${C_RESET}"
++            sleep 0.08
++            frame=$(( frame + 1 ))
++        done
++    ) 1>&"${AIF_TTY}" 2>/dev/null &
++    AIF_SPINNER_PID=$!
++}
++
++# Stop the spinner and leave the cursor at the start of its (cleared) line.
++aif_spinner_stop() {
++    if [[ -n "${AIF_SPINNER_PID}" ]]; then
++        kill -TERM "${AIF_SPINNER_PID}" 2>/dev/null || true
++        wait "${AIF_SPINNER_PID}" 2>/dev/null || true
++        AIF_SPINNER_PID=""
++    fi
++    aif_put $'\r\e[J'
++    aif_show_cursor
++}
++
++# Run a command behind a spinner; its output goes to the setup log. The
++# command stays in the foreground of this shell, so errexit, variables set by
++# shell functions and Ctrl-C behave exactly as without the UI. A failure ends
++# the script and is drawn by aif_on_exit.
++aif_step() {
++    local label="$1" padded
++    shift
++    aif_spinner_start "${label}"
++    AIF_STEP_ACTIVE=1
++    "$@" >>"${AIF_LOG}" 2>&1
++    # shellcheck disable=SC2034
++    AIF_STEP_ACTIVE=0
++    aif_spinner_stop
++    aif_elapsed "$(( SECONDS - AIF_STEP_STARTED ))"
++    printf -v padded '%-26s' "${label}"
++    aif_line "  ${C_MUTED}${G_BAR}${C_RESET}  ${C_OK}${G_OK}${C_RESET} ${padded} ${C_MUTED}${AIF_ELAPSED}${C_RESET}"
++    AIF_STEP_LABEL=""
++}
++
++# Print text under the guide bar, folded to the terminal width.
++aif_paragraph() {
++    local colour="$1" text="$2" line width=$(( AIF_COLS - 8 ))
++    (( width < 30 )) && width=30
++    while IFS= read -r line; do
++        aif_line "  ${C_MUTED}${G_BAR}${C_RESET}  ${colour}${line}${C_RESET}"
++    done < <(printf '%s\n' "${text}" | fold -s -w "${width}")
++}
++
++aif_error() {
++    AIF_ERROR_SHOWN=1
++    aif_bar
++    aif_line "  ${C_BRAND}${G_FAIL}${C_RESET}  ${C_BOLD}Setup cannot continue${C_RESET}"
++    aif_paragraph "" "$*"
++    aif_line "  ${C_MUTED}${G_END}${C_RESET}"
++}
++
++# A message the operator has to act on. Arguments: title, then body lines.
++aif_notice() {
++    local title="$1" line
++    shift
++    aif_bar
++    aif_line "  ${C_WARN}${G_WARN}${C_RESET}  ${C_BOLD}${title}${C_RESET}"
++    aif_bar
++    for line in "$@"; do
++        aif_bar "${line}"
++    done
++    aif_line "  ${C_MUTED}${G_END}${C_RESET}"
++}
++
++aif_on_exit() {
++    local status=$? line count=0 width step_output reason
++    trap - EXIT
++    if [[ "${AIF_TUI}" -ne 1 ]]; then
++        exit "${status}"
++    fi
++    if (( status == 130 || status == 143 )); then
++        if [[ -n "${AIF_STEP_LABEL}" ]]; then
++            aif_spinner_stop
++            aif_elapsed "$(( SECONDS - AIF_STEP_STARTED ))"
++            aif_line "  ${C_MUTED}${G_BAR}${C_RESET}  ${C_WARN}${G_FAIL}${C_RESET} ${AIF_STEP_LABEL}  ${C_MUTED}interrupted after ${AIF_ELAPSED}${C_RESET}"
++        fi
++        aif_show_cursor
++        aif_bar
++        aif_line "  ${C_WARN}${G_FAIL}${C_RESET}  ${C_BOLD}Setup interrupted.${C_RESET} ${C_MUTED}Run it again to continue.${C_RESET}"
++        aif_line ""
++    elif [[ -n "${AIF_STEP_LABEL}" ]]; then
++        # A step failed while its output went to the log: show the end of it.
++        aif_spinner_stop
++        aif_elapsed "$(( SECONDS - AIF_STEP_STARTED ))"
++        aif_measure
++        aif_line "  ${C_MUTED}${G_BAR}${C_RESET}  ${C_BRAND}${G_FAIL}${C_RESET} ${AIF_STEP_LABEL}  ${C_MUTED}failed after ${AIF_ELAPSED}${C_RESET}"
++        aif_bar
++        step_output="$(tail -c "+$(( AIF_STEP_LOG_OFFSET + 1 ))" "${AIF_LOG}" 2>/dev/null \
++            | grep -v -e '^--- ' -e '^$' || true)"
++        reason="$(printf '%s\n' "${step_output}" \
++            | sed -n 's/^\[aifactory-setup\] ERROR: //p' | tail -n 1)"
++        width=$(( AIF_COLS - 10 ))
++        while IFS= read -r line; do
++            line="${line##*$'\r'}"
++            line="${line//[^[:print:]]/}"
++            if [[ -z "${line}" || "${line}" == "[aifactory-setup] ERROR: "* ]]; then
++                continue
++            fi
++            aif_fit "${line}" "${width}"
++            aif_line "  ${C_MUTED}${G_BAR}    ${AIF_FITTED}${C_RESET}"
++            count=$(( count + 1 ))
++        done < <(printf '%s\n' "${step_output}" | tail -n 12)
++        if (( count == 0 )); then
++            aif_bar "${C_MUTED}  (the command printed nothing)${C_RESET}"
++        fi
++        aif_bar
++        aif_line "  ${C_BRAND}${G_FAIL}${C_RESET}  ${C_BOLD}Setup stopped${C_RESET}"
++        if [[ -n "${reason}" ]]; then
++            aif_paragraph "" "${reason}"
++        fi
++        aif_bar "${C_MUTED}Full output: ${AIF_LOG}${C_RESET}"
++        aif_line "  ${C_MUTED}${G_END}${C_RESET}"
++    elif (( status != 0 )) && [[ "${AIF_ERROR_SHOWN}" -eq 0 ]]; then
++        aif_show_cursor
++        aif_line "  ${C_BRAND}${G_FAIL}${C_RESET}  ${C_BOLD}Setup stopped (exit ${status})${C_RESET}"
++        aif_bar "${C_MUTED}Log: ${AIF_LOG}${C_RESET}"
++    fi
++    aif_show_cursor
++    exit "${status}"
++}
++
++# Start the UI when the terminal supports it. Arguments: project directory,
++# then the installer arguments. Leaves AIF_TUI=0 for the plain output.
++aif_tui_start() {
++    local project_dir="$1"
++    shift
++    if ! aif_tui_detect "$@"; then
++        AIF_TUI=0
++        return 0
++    fi
++    AIF_TUI=1
++    exec {AIF_TTY}>&1
++    aif_measure
++    aif_palette
++    aif_log_open
++    trap aif_on_exit EXIT
++    trap 'exit 130' INT
++    trap 'exit 143' TERM
++    aif_splash "${project_dir}" "$@"
++    # The Python installer continues below the same guide bar.
++    export AIFACTORY_TUI_SPLASH=1
++    export AIFACTORY_TUI_COLOR="${AIF_COLOR}"
++    export AIFACTORY_TUI_GLYPHS="${AIF_GLYPHS}"
++}
++
++# Hand the terminal back before the Python installer takes over.
++aif_tui_finish() {
++    if [[ "${AIF_TUI}" -ne 1 ]]; then
++        return 0
++    fi
++    aif_show_cursor
++    trap - EXIT INT TERM
++    exec {AIF_TTY}>&-
++    AIF_TTY=1
++}
+diff --git a/deploy/package_offline_patch.py b/deploy/package_offline_patch.py
+index a6e9ba6..f7359fc 100644
+--- a/deploy/package_offline_patch.py
++++ b/deploy/package_offline_patch.py
+@@ -42,6 +42,7 @@ PATCH_SOURCE_PATHS = (
+     "app/installer/engine.py",
+     "deploy/deploy.sh",
+     "deploy/aifactory-setup.sh",
++    "deploy/aifactory-tui.sh",
+     "deploy/install_offline_system_packages.sh",
+     "deploy/package_offline.py",
+     "deploy/package_offline_patch.py",
+diff --git a/tests/test_installer_tui.py b/tests/test_installer_tui.py
+new file mode 100644
+index 0000000..75114c9
+--- /dev/null
++++ b/tests/test_installer_tui.py
+@@ -0,0 +1,468 @@
++"""Terminal UI of the installer: selection rules, prompts, the live plan view
++and the shell bootstrap helpers. Everything runs on a pseudo-terminal."""
++
++from __future__ import annotations
++
++import io
++import os
++import pty
++import re
++import subprocess
++import sys
++import termios
++import threading
++import time
++from pathlib import Path
++
++import pytest
++
++from app.installer.engine import InstallPlan, PlanStep
++from app.installer.platform import InstallerError
++from app.installer.tui import TerminalUI, clean_output_line, format_elapsed
++from app.installer.ui import InstallerUI, create_ui
++
++PROJECT_ROOT = Path(__file__).resolve().parents[1]
++TUI_SCRIPT = PROJECT_ROOT / "deploy" / "aifactory-tui.sh"
++
++
++def _text(screen: str) -> str:
++    """What is left on screen once colours and cursor movement are removed."""
++    return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", screen)
++
++
++class Terminal:
++    """A pseudo-terminal whose output is collected in the background."""
++
++    def __init__(self):
++        self.master, self.slave = pty.openpty()
++        # Keys are typed before the prompt reads them; a real terminal would
++        # echo that type-ahead, which is not what these tests look at.
++        attributes = termios.tcgetattr(self.slave)
++        attributes[3] &= ~termios.ECHO
++        termios.tcsetattr(self.slave, termios.TCSANOW, attributes)
++        self.stream = os.fdopen(os.dup(self.slave), "w", encoding="utf-8")
++        self.chunks: list[bytes] = []
++        self.reader = threading.Thread(target=self._read, daemon=True)
++        self.reader.start()
++
++    def _read(self) -> None:
++        while True:
++            try:
++                data = os.read(self.master, 65536)
++            except OSError:
++                return
++            if not data:
++                return
++            self.chunks.append(data)
++
++    def type(self, keys: bytes) -> None:
++        os.write(self.master, keys)
++
++    def type_after(self, shown: bytes, keys: bytes) -> None:
++        """Type once ``shown`` is on screen, i.e. while the prompt reads keys.
++
++        Control keys such as Ctrl-D mean something else to the terminal
++        driver until the prompt has switched it to single-key input.
++        """
++
++        def wait() -> None:
++            deadline = time.monotonic() + 10
++            while shown not in b"".join(self.chunks) and time.monotonic() < deadline:
++                time.sleep(0.01)
++            os.write(self.master, keys)
++
++        threading.Thread(target=wait, daemon=True).start()
++
++    def close(self) -> str:
++        self.stream.close()
++        os.close(self.slave)
++        self.reader.join(timeout=5)
++        os.close(self.master)
++        return _text(b"".join(self.chunks).decode("utf-8", "replace"))
++
++    def ui(self, **options) -> TerminalUI:
++        options.setdefault("color", "none")
++        options.setdefault("glyphs", "ascii")
++        options.setdefault("animate", False)
++        options.setdefault("show_header", False)
++        return TerminalUI(stream=self.stream, input_fd=self.slave, **options)
++
++
++@pytest.fixture
++def terminal():
++    value = Terminal()
++    try:
++        yield value
++    finally:
++        if not value.stream.closed:
++            value.close()
++
++
++def test_plain_ui_without_a_terminal(monkeypatch):
++    monkeypatch.setenv("TERM", "xterm-256color")
++    monkeypatch.setattr(sys, "stdout", io.StringIO())
++
++    assert type(create_ui()) is InstallerUI
++
++
++def test_plain_ui_on_request_or_dumb_terminal(monkeypatch, terminal):
++    monkeypatch.setattr(sys, "stdout", terminal.stream)
++    monkeypatch.setenv("TERM", "xterm-256color")
++    monkeypatch.delenv("AIFACTORY_PLAIN", raising=False)
++
++    assert type(create_ui(plain=True)) is InstallerUI
++    monkeypatch.setenv("AIFACTORY_PLAIN", "1")
++    assert type(create_ui()) is InstallerUI
++    monkeypatch.delenv("AIFACTORY_PLAIN")
++    monkeypatch.setenv("TERM", "dumb")
++    assert type(create_ui()) is InstallerUI
++
++
++def test_terminal_ui_on_a_terminal(monkeypatch, terminal):
++    monkeypatch.setattr(sys, "stdout", terminal.stream)
++    monkeypatch.setenv("TERM", "xterm-256color")
++    monkeypatch.setenv("AIFACTORY_TUI_SPLASH", "1")
++    monkeypatch.delenv("AIFACTORY_PLAIN", raising=False)
++
++    assert isinstance(create_ui(), TerminalUI)
++
++
++def test_menu_follows_arrows_and_numbers(terminal):
++    ui = terminal.ui()
++    options = [("a", "Alpha"), ("b", "Beta"), ("c", "Gamma")]
++
++    terminal.type(b"\x1b[B\x1b[B\x1b[A\r")
++    assert ui.choose("Pick", options) == "b"
++    terminal.type(b"3\r")
++    assert ui.choose("Pick", options) == "c"
++    terminal.type(b"\r")
++    assert ui.choose("Pick", options, default=2) == "b"
++
++    screen = terminal.close()
++    assert "Pick - Beta" in screen
++    assert "Pick - Gamma" in screen
++
++
++def test_text_prompt_default_edit_and_secret(terminal):
++    ui = terminal.ui()
++
++    terminal.type(b"\r")
++    assert ui.ask("URL", "http://127.0.0.1") == "http://127.0.0.1"
++    terminal.type(b"  worker-01x\x7f \r")
++    assert ui.ask("Name", "default") == "worker-01"
++    terminal.type(b"\t:8443\r")
++    assert ui.ask("URL", "https://host") == "https://host:8443"
++    terminal.type(b"s3cret pass\r")
++    assert ui.secret("Password: ") == "s3cret pass"
++
++    screen = terminal.close()
++    assert "s3cret" not in screen
++    assert "Password - ********" in screen
++
++
++def test_confirm_keys(terminal):
++    ui = terminal.ui()
++
++    terminal.type(b"\r")
++    assert ui.confirm("Proceed?", False) is False
++    terminal.type(b"\x1b[C\r")
++    assert ui.confirm("Proceed?", False) is True
++    terminal.type(b"n")
++    assert ui.confirm("Proceed?", True) is False
++    terminal.close()
++
++
++def test_interrupt_restores_the_terminal(terminal):
++    ui = terminal.ui()
++    before = termios.tcgetattr(terminal.slave)
++
++    terminal.type_after(b"enter to confirm", b"\x04")
++    with pytest.raises(EOFError):
++        ui.ask("Name")
++
++    assert termios.tcgetattr(terminal.slave) == before
++    terminal.close()
++    assert b"".join(terminal.chunks).endswith(b"\x1b[?25h")
++
++
++def test_install_answers_through_the_terminal_ui(terminal):
++    from app.installer.models import DeploymentRole
++
++    ui = terminal.ui()
++    terminal.type(
++        b"https://controller.example\rworker-id\r/root/token\rcompute-01\r\r"
++    )
++    result = ui.collect_install_config(DeploymentRole.WORKER)
++
++    assert result.controller_url == "https://controller.example"
++    assert result.worker_id == "worker-id"
++    assert result.worker_name == "compute-01"
++    assert result.workspace_root == "/var/lib/aifactory/workspaces"
++    terminal.close()
++
++
++def _echo(text: str):
++    return lambda: subprocess.run(["echo", text], check=True)
++
++
++def test_live_plan_keeps_command_output_in_the_log(terminal, tmp_path, monkeypatch):
++    log = tmp_path / "setup.log"
++    monkeypatch.setenv("AIFACTORY_SETUP_LOG", str(log))
++    ui = terminal.ui()
++    plan = InstallPlan(
++        "Install",
++        [
++            PlanStep("one", "First step", _echo("output-of-first")),
++            PlanStep("two", "Second step", _echo("output-of-second")),
++        ],
++    )
++    stdout_before = os.fstat(1)
++
++    ui.run_plan(plan)
++
++    assert os.fstat(1) == stdout_before
++    screen = terminal.close()
++    assert "+ First step" in screen
++    assert "+ Second step" in screen
++    assert "Install completed successfully" in screen
++    assert "output-of-first" not in screen
++    written = log.read_text(encoding="utf-8")
++    assert "--- First step" in written
++    assert "output-of-first" in written
++    assert "output-of-second" in written
++    assert log.stat().st_mode & 0o777 == 0o600
++
++
++def test_live_plan_shows_the_output_of_a_failed_step(terminal, tmp_path, monkeypatch):
++    monkeypatch.setenv("AIFACTORY_SETUP_LOG", str(tmp_path / "setup.log"))
++    ui = terminal.ui()
++    rolled_back = []
++
++    def fail():
++        subprocess.run(["sh", "-c", "echo no such registry >&2"], check=True)
++        raise InstallerError("Command failed (125): podman pull")
++
++    plan = InstallPlan(
++        "Update",
++        [PlanStep("one", "First step", _echo("fine")), PlanStep("two", "Pull image", fail)],
++        on_failure=lambda: rolled_back.append(True),
++    )
++    stdout_before = os.fstat(1)
++
++    with pytest.raises(InstallerError, match="podman pull"):
++        ui.run_plan(plan)
++    ui.write("ERROR: Command failed (125): podman pull")
++
++    assert rolled_back == [True]
++    assert os.fstat(1) == stdout_before
++    screen = terminal.close()
++    assert "x Pull image" in screen
++    assert "no such registry" in screen
++    assert "Rolled back to the previous release" in screen
++    assert f"Full output: {tmp_path / 'setup.log'}" in screen
++    assert "completed successfully" not in screen
++
++
++def test_plan_reports_each_step_to_the_observer():
++    events = []
++
++    class Observer:
++        def step_started(self, index, total, step):
++            events.append(("started", index, total, step.key))
++
++        def step_finished(self, index, total, step):
++            events.append(("finished", index, total, step.key))
++
++    plan = InstallPlan(
++        "Plan",
++        [PlanStep("a", "A", lambda: None), PlanStep("b", "B", lambda: None)],
++    )
++    plan.execute(observer=Observer())
++
++    assert events == [
++        ("started", 0, 2, "a"),
++        ("finished", 0, 2, "a"),
++        ("started", 1, 2, "b"),
++        ("finished", 1, 2, "b"),
++    ]
++
++
++def test_plan_survives_a_broken_observer():
++    applied = []
++
++    class Broken:
++        def step_started(self, index, total, step):
++            raise RuntimeError("drawing failed")
++
++        step_finished = None
++
++    InstallPlan("Plan", [PlanStep("a", "A", lambda: applied.append("a"))]).execute(
++        observer=Broken()
++    )
++
++    assert applied == ["a"]
++
++
++def test_plan_reports_failure_and_rollback_result():
++    events = []
++
++    class Observer:
++        def step_failed(self, index, total, step, error):
++            events.append(("failed", step.key, str(error)))
++
++        def rollback_started(self):
++            events.append("rollback")
++
++        def rollback_finished(self, succeeded):
++            events.append(("rolled-back", succeeded))
++
++    def explode():
++        raise InstallerError("boom")
++
++    def broken_rollback():
++        raise InstallerError("disk full")
++
++    with pytest.raises(InstallerError, match="boom"):
++        InstallPlan(
++            "Plan", [PlanStep("a", "A", explode)], on_failure=lambda: None
++        ).execute(observer=Observer())
++    with pytest.raises(InstallerError, match="rollback also failed: disk full"):
++        InstallPlan(
++            "Plan", [PlanStep("a", "A", explode)], on_failure=broken_rollback
++        ).execute(observer=Observer())
++
++    assert events == [
++        ("failed", "a", "boom"),
++        "rollback",
++        ("rolled-back", True),
++        ("failed", "a", "boom"),
++        "rollback",
++        ("rolled-back", False),
++    ]
++
++
++def test_output_lines_are_safe_to_draw():
++    assert clean_output_line("progress 10%\rprogress 90%\x1b[0m\x07") == "progress 90%"
++    assert clean_output_line("\x1b[31mError:\x1b[0m\tfailed  ") == "Error: failed"
++    assert format_elapsed(7.9) == "7s"
++    assert format_elapsed(125) == "2m 05s"
++
++
++def _bootstrap(script: str, tmp_path: Path, **environment: str) -> tuple[int, str]:
++    """Run shell lines that use deploy/aifactory-tui.sh on a pseudo-terminal."""
++    master, slave = pty.openpty()
++    env = {
++        "PATH": os.environ["PATH"],
++        "TERM": "xterm-256color",
++        "LC_ALL": "C",
++        "AIFACTORY_NO_ANIMATION": "1",
++        "AIFACTORY_SETUP_LOG": str(tmp_path / "setup.log"),
++        **environment,
++    }
++    process = subprocess.Popen(
++        [
++            "bash",
++            "-c",
++            f'set -Eeuo pipefail\nsource "{TUI_SCRIPT}"\n'
++            f'aif_tui_start "{PROJECT_ROOT}"\n{script}',
++        ],
++        stdin=slave,
++        stdout=slave,
++        stderr=slave,
++        env=env,
++        cwd=tmp_path,
++    )
++    os.close(slave)
++    chunks = []
++    while True:
++        try:
++            data = os.read(master, 65536)
++        except OSError:
++            break
++        if not data:
++            break
++        chunks.append(data)
++    os.close(master)
++    return process.wait(timeout=30), _text(b"".join(chunks).decode("utf-8", "replace"))
++
++
++def test_bootstrap_ui_runs_steps_behind_the_log(tmp_path):
++    status, screen = _bootstrap(
++        'aif_section "Preparing"\n'
++        'aif_check "Operating system" "Rocky Linux 10"\n'
++        'aif_step "Quiet step" sh -c "echo hidden-step-output"\n'
++        'aif_tui_finish\n'
++        'echo "TUI=${AIF_TUI} LOG=${AIFACTORY_SETUP_LOG} SPLASH=${AIFACTORY_TUI_SPLASH}"\n',
++        tmp_path,
++    )
++
++    assert status == 0
++    assert "TCMB" in screen and "AI FACTORY" in screen
++    assert "+ Operating system" in screen
++    assert "+ Quiet step" in screen
++    assert "hidden-step-output" not in screen
++    assert f"TUI=1 LOG={tmp_path / 'setup.log'} SPLASH=1" in screen
++    assert "hidden-step-output" in (tmp_path / "setup.log").read_text()
++
++
++def test_bootstrap_ui_shows_why_a_step_failed(tmp_path):
++    status, screen = _bootstrap(
++        'aif_step "Install packages" sh -c "echo mirror unreachable >&2; exit 7"\n'
++        "echo not-reached\n",
++        tmp_path,
++    )
++
++    assert status == 7
++    assert "x Install packages" in screen
++    assert "mirror unreachable" in screen
++    assert "Setup stopped" in screen
++    assert "not-reached" not in screen
++
++
++def test_bootstrap_ui_stays_plain_without_a_terminal(tmp_path):
++    result = subprocess.run(
++        [
++            "bash",
++            "-c",
++            f'source "{TUI_SCRIPT}"; aif_tui_start "{PROJECT_ROOT}"; echo "TUI=${{AIF_TUI}}"',
++        ],
++        capture_output=True,
++        text=True,
++        env={"PATH": os.environ["PATH"], "TERM": "xterm-256color"},
++        cwd=tmp_path,
++        check=True,
++    )
++
++    assert result.stdout == "TUI=0\n"
++    assert result.stderr == ""
++
++
++def test_bootstrap_ui_honours_plain_flag_on_a_terminal(tmp_path):
++    master, slave = pty.openpty()
++    process = subprocess.run(
++        [
++            "bash",
++            "-c",
++            f'source "{TUI_SCRIPT}"; aif_tui_start "{PROJECT_ROOT}" --plain install; '
++            'echo "TUI=${AIF_TUI}"',
++        ],
++        stdin=slave,
++        stdout=slave,
++        stderr=slave,
++        env={"PATH": os.environ["PATH"], "TERM": "xterm-256color"},
++        cwd=tmp_path,
++        check=True,
++    )
++    os.close(slave)
++    screen = os.read(master, 65536).decode()
++    os.close(master)
++
++    assert process.returncode == 0
++    assert screen.strip() == "TUI=0"
++
++
++def test_setup_script_falls_back_when_the_ui_file_is_missing():
++    setup = (PROJECT_ROOT / "deploy" / "aifactory-setup.sh").read_text(encoding="utf-8")
++
++    assert 'if [[ -r "${SCRIPT_DIR}/aifactory-tui.sh" ]]; then' in setup
++    assert setup.index("AIF_TUI=0") < setup.index('source "${SCRIPT_DIR}/aifactory-tui.sh"')
+-- 
+2.43.0
+
