@@ -42,6 +42,7 @@ PATCH_SOURCE_PATHS = (
     "app/installer/engine.py",
     "deploy/deploy.sh",
     "deploy/aifactory-setup.sh",
+    "deploy/aifactory-tui.sh",
     "deploy/install_offline_system_packages.sh",
     "deploy/package_offline.py",
     "deploy/package_offline_patch.py",

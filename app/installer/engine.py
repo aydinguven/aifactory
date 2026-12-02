@@ -78,6 +78,17 @@ class PlanStep:
     apply: Callable[[], None]
 
 
+def _notify(observer: object | None, hook: str, *arguments) -> None:
+    """Tell the UI about plan progress; a drawing error never stops a plan."""
+    callback = getattr(observer, hook, None)
+    if callback is None:
+        return
+    try:
+        callback(*arguments)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 class InstallPlan:
     def __init__(
         self,
@@ -96,22 +107,36 @@ class InstallPlan:
     def descriptions(self) -> list[str]:
         return [step.description for step in self.steps]
 
-    def execute(self) -> None:
+    def execute(self, observer: object | None = None) -> None:
+        """Apply the steps in order.
+
+        ``observer`` is the interactive UI (app/installer/tui.py); it may
+        implement ``step_started``, ``step_finished``, ``step_failed``,
+        ``rollback_started`` and ``rollback_finished``.
+        """
+        total = len(self.steps)
+        index, step = 0, None
         try:
             for index, step in enumerate(self.steps):
-                self.progress.step(index, len(self.steps), step.key, step.description)
+                self.progress.step(index, total, step.key, step.description)
+                _notify(observer, "step_started", index, total, step)
                 step.apply()
+                _notify(observer, "step_finished", index, total, step)
         except Exception as exc:
+            _notify(observer, "step_failed", index, total, step, exc)
             if self.on_failure is not None:
                 self.progress.rollback(str(exc))
+                _notify(observer, "rollback_started")
                 try:
                     self.on_failure()
                 except Exception as rollback_exc:
+                    _notify(observer, "rollback_finished", False)
                     # Report the original failure first; a rollback error alone
                     # hides why the update stopped.
                     raise InstallerError(
                         f"{exc}\nAutomatic rollback also failed: {rollback_exc}"
                     ) from exc
+                _notify(observer, "rollback_finished", True)
             raise
 
 

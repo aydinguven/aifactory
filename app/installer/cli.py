@@ -25,7 +25,7 @@ from app.installer.models import (
 from app.installer.platform import CommandRunner, InstallerError
 from app.installer.progress import ProgressReporter
 from app.installer.release import prepare_release
-from app.installer.ui import InstallerUI
+from app.installer.ui import InstallerUI, create_ui
 from app.installer.update_source import resolve_update_bundle
 from app.platform_release import (
     load_platform_release,
@@ -131,6 +131,11 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--dry-run", action="store_true", help="show and record commands without changing the host")
     parser.add_argument("--yes", action="store_true", help="accept the displayed plan")
+    parser.add_argument(
+        "--plain",
+        action="store_true",
+        help="plain line output instead of the animated terminal UI",
+    )
     parser.add_argument("--filesystem-root", default="/", help=argparse.SUPPRESS)
     commands = parser.add_subparsers(dest="command")
 
@@ -256,9 +261,23 @@ def _execute_plan(plan, ui: InstallerUI, *, assume_yes: bool) -> bool:
     if not assume_yes and not ui.confirm("Proceed with this plan?", False):
         ui.write("No changes were made.")
         return False
-    plan.execute()
-    ui.write(f"\n{plan.title} completed successfully.")
+    ui.run_plan(plan)
     return True
+
+
+def _install_summary(config: InstallConfig) -> list[tuple[str, str]]:
+    """What the operator needs right after an installation."""
+    rows = [("Role", config.role.value)]
+    if config.installs_controller:
+        rows.append(("Sign in", config.public_url))
+        rows.append(("Administrator", config.admin_username))
+    else:
+        rows.append(("Controller", config.controller_url))
+        rows.append(("Worker", config.worker_name))
+    rows.append(
+        ("Status", f"sudo bash {config.install_root}/current/deploy/aifactory-setup.sh status")
+    )
+    return rows
 
 
 def _interactive_command(ui: InstallerUI, installed: bool) -> str:
@@ -284,7 +303,18 @@ def main(argv: list[str] | None = None) -> int:
     os.umask(0o022)
     parser = _parser()
     args = parser.parse_args(argv)
-    ui = InstallerUI()
+    ui = create_ui(plain=args.plain)
+    try:
+        return _run(parser, args, ui)
+    except (KeyboardInterrupt, EOFError):
+        ui.close()
+        ui.write("\nInterrupted. Run aifactory-setup again to continue.")
+        return 130
+    finally:
+        ui.close()
+
+
+def _run(parser: argparse.ArgumentParser, args, ui: InstallerUI) -> int:
     runner = CommandRunner(dry_run=args.dry_run)
     engine = InstallerEngine(
         filesystem_root=Path(args.filesystem_root),
@@ -329,13 +359,15 @@ def main(argv: list[str] | None = None) -> int:
                 ui.write(
                     f"Worker installation artifact published: {published.name}"
                 )
+            if applied and not args.dry_run:
+                ui.summary("Installation complete", _install_summary(config))
             return 0
 
         if command == "status":
             state_root = (
                 LEGACY.state_root if needs_migration(engine.host_path) else DEFAULT_STATE_ROOT
             )
-            ui.write(json.dumps(engine.status(state_root), indent=2))
+            ui.data(json.dumps(engine.status(state_root), indent=2))
             return 0
 
         if not args.dry_run and recover_interrupted_migration(

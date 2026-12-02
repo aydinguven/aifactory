@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import getpass
+import os
 import sys
 from collections.abc import Callable
 
@@ -176,3 +177,39 @@ class InstallerUI:
         self.write(f"\n{title}")
         for line in lines:
             self.write(f"  - {line}")
+
+    def run_plan(self, plan) -> None:
+        plan.execute()
+        self.write(f"\n{plan.title} completed successfully.")
+
+    def data(self, text: str) -> None:
+        """Machine-readable output such as the status JSON."""
+        self.write(text)
+
+    def summary(self, title: str, rows: list[tuple[str, str]]) -> None:
+        """Closing card of the terminal UI; the plain output has none."""
+
+    def close(self) -> None:
+        """Hand the terminal back; nothing to do for the plain output."""
+
+
+def create_ui(*, plain: bool = False) -> InstallerUI:
+    """The animated terminal UI on a capable terminal, else the plain one.
+
+    Pipes, log files, the root updater and ``--plain`` / ``AIFACTORY_PLAIN=1``
+    always get the plain output.
+    """
+    if plain or os.environ.get("AIFACTORY_PLAIN") == "1":
+        return InstallerUI()
+    if os.environ.get("TERM", "dumb") in {"", "dumb", "unknown"}:
+        return InstallerUI()
+    try:
+        if not sys.stdout.isatty():
+            return InstallerUI()
+        from app.installer.tui import TerminalUI, termios
+
+        if termios is None:
+            return InstallerUI()
+        return TerminalUI()
+    except Exception:  # noqa: BLE001 - never let the UI stop an installation
+        return InstallerUI()

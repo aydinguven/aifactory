@@ -15,6 +15,30 @@ From a verified checkout or extracted release:
 The menu provides controller, all-in-one, and worker installation plus update,
 repair, status, backup, restore, and uninstall.
 
+### Terminal UI
+
+On an interactive terminal the installer opens with the animated TCMB AI
+Factory splash, then shows arrow-key menus, inline prompts, and one live line
+per running step. While a bootstrap step or an installation plan runs, the
+output of its commands goes to `/var/log/aifactory-setup.log` (mode 0600)
+instead of the screen; the last line is shown under the spinner, and the end
+of the output is printed if a step fails.
+
+Pipes, log files, CI, and the platform updater are not terminals and keep the
+plain line output unchanged. On a terminal:
+
+| Setting | Effect |
+| --- | --- |
+| `--plain` or `AIFACTORY_PLAIN=1` | plain line output, command output on screen |
+| `AIFACTORY_NO_ANIMATION=1` | styled output without motion |
+| `NO_COLOR=1` | same layout without colours |
+| `AIFACTORY_SETUP_LOG=/path` | write the captured command output elsewhere |
+
+`sudo` removes `COLORTERM`, so the 256-colour palette is the usual one; the
+Linux virtual console and non-UTF-8 locales get an ASCII version. Menus also
+accept the option number, and `tab` copies a default into the field to edit
+it.
+
 The shell bootstrap validates the OS, architecture, root privileges, DNF, and
 systemd. If subscription-manager is absent, it installs it from configured
 repositories. If those repositories cannot provide it, a matching
