@@ -219,6 +219,7 @@ class PodmanService:
         self,
         *args: str,
         timeout: float | None = None,
+        merge_stderr: bool = False,
     ) -> tuple[int, str, str]:
         """Execute Podman without waiting for descendant processes to close pipes.
 
@@ -227,6 +228,9 @@ class PodmanService:
         container exits even though the Podman client has already completed.
         File-backed output lets us wait for the CLI process itself and still
         retain its diagnostics.
+
+        merge_stderr sends stderr into the stdout file, in the order Podman
+        wrote them, and returns an empty stderr.
         """
         cmd = [self.podman_bin, *args]
         safe_command = _redacted_command(cmd)
@@ -238,7 +242,7 @@ class PodmanService:
                     *cmd,
                     stdin=asyncio.subprocess.DEVNULL,
                     stdout=stdout_file,
-                    stderr=stderr_file,
+                    stderr=asyncio.subprocess.STDOUT if merge_stderr else stderr_file,
                 )
                 try:
                     if timeout is None:
@@ -857,12 +861,17 @@ class PodmanService:
             logs = self._mock_containers.get(container_name, {}).get("logs", [])
             return "\n".join(logs) or "Henüz log bulunmuyor."
 
-        code, stdout, stderr = await self.run_cmd("logs", "--tail", str(tail), container_name)
+        # `podman logs` replays the container's stdout on its stdout and the
+        # container's stderr on its stderr. Most workspace processes log to
+        # stderr, so both streams go into one file, in the order written.
+        code, output, _ = await self.run_cmd(
+            "logs", "--tail", str(tail), container_name, merge_stderr=True
+        )
         if code != 0:
-            if "no container with name or ID" in stderr or "no such container" in stderr:
+            if "no container with name or ID" in output or "no such container" in output:
                 return f"Container '{container_name}' çalışmıyor veya henüz oluşturulmadı."
-            return f"Container logları ({container_name}): {stderr or stdout}"
-        return stdout or stderr or "Container çalışıyor. Henüz log çıktısı yok."
+            return f"Container logları ({container_name}): {output}"
+        return output or "Container çalışıyor. Henüz log çıktısı yok."
 
     async def load_offline_images(self, images_dir: Path | str) -> list[str]:
         """Load any .tar or .tar.gz image archives present in images_dir into Podman."""

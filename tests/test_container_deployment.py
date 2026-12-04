@@ -196,6 +196,13 @@ def test_browser_workspace_image_is_pinned_and_proxy_compatible():
     # or a WebSocket wrapper that sends later corrupts the VNC stream.
     assert "data.slice()" in client
     assert "new RFB(screen, openSocket()" in client
+    # A fractional window size (Windows display scaling) made noVNC request a
+    # remote resize every 100 ms; the screen box is kept in whole pixels.
+    assert "Math.floor(box.width)" in client and "Math.floor(box.height)" in client
+    assert "#screen { position: fixed; inset: 0; }" not in client
+    # Only the focused tab sets the shared remote size; the rest scale to fit.
+    assert "rfb.resizeSession = document.hasFocus()" in client
+    assert "rfb.scaleViewport = true" in client
 
     managed = json.loads(
         (context / "policies" / "managed.json").read_text(encoding="utf-8")

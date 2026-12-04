@@ -623,3 +623,51 @@ async def test_gpu_container_uses_one_exact_cdi_device(monkeypatch):
             template_id="vscode-python", flavor_id="g1.shared", host_port=10102,
             workspace_token="token", accelerator_cdi_name="nvidia.com/gpu=all",
         )
+
+
+@pytest.mark.asyncio
+async def test_get_logs_keeps_container_stderr_in_order(tmp_path):
+    """`podman logs` replays container stderr on its own stderr; keep both.
+
+    Most workspace processes (the browser image's server.py, Xvnc) log to
+    stderr, so returning stdout alone hid everything but one line.
+    """
+    fake_podman = tmp_path / "podman"
+    fake_podman.write_text(
+        "#!/bin/sh\n"
+        'echo "aifactory-browser: 1 CA certificate(s) trusted"\n'
+        'echo "Xvnc TigerVNC 1.15.0" >&2\n'
+        'echo "aifactory-browser: listening on 6080 (panel paste: on)" >&2\n'
+        'echo "stdout again"\n',
+        encoding="utf-8",
+    )
+    fake_podman.chmod(0o755)
+    svc = PodmanService(podman_bin=str(fake_podman))
+    svc._mock_mode = False
+
+    logs = await svc.get_logs("aifactory-ws-example")
+
+    assert logs.splitlines() == [
+        "aifactory-browser: 1 CA certificate(s) trusted",
+        "Xvnc TigerVNC 1.15.0",
+        "aifactory-browser: listening on 6080 (panel paste: on)",
+        "stdout again",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_get_logs_reports_missing_container_from_stderr(tmp_path):
+    fake_podman = tmp_path / "podman"
+    fake_podman.write_text(
+        "#!/bin/sh\n"
+        'echo "Error: no container with name or ID \\"aifactory-ws-gone\\" found" >&2\n'
+        "exit 125\n",
+        encoding="utf-8",
+    )
+    fake_podman.chmod(0o755)
+    svc = PodmanService(podman_bin=str(fake_podman))
+    svc._mock_mode = False
+
+    logs = await svc.get_logs("aifactory-ws-gone")
+
+    assert logs == "Container 'aifactory-ws-gone' çalışmıyor veya henüz oluşturulmadı."

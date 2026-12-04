@@ -9,7 +9,8 @@
   * { box-sizing: border-box; }
   html, body { height: 100%; margin: 0; background: #1b1f27; color: #e6ecf5; overflow: hidden; }
   [hidden] { display: none !important; }
-  #screen { position: fixed; inset: 0; }
+  /* Sized in whole pixels by fitScreen() below. */
+  #screen { position: fixed; top: 0; left: 0; width: 100%; height: 100%; }
   #status {
     position: fixed; inset: 0; display: flex; flex-direction: column;
     align-items: center; justify-content: center; gap: 14px;
@@ -206,8 +207,11 @@ function connect() {
   }
   showStatus("Tarayıcıya bağlanılıyor…");
   rfb = new RFB(screen, openSocket(), { shared: true });
-  rfb.resizeSession = true;   // the remote screen follows this window's size
-  rfb.scaleViewport = false;
+  // The remote screen follows this window's size, but only while this tab is
+  // the one in use (see claimRemoteSize). Any size mismatch is scaled to fit
+  // rather than shown with scrollbars.
+  rfb.resizeSession = document.hasFocus();
+  rfb.scaleViewport = true;
   rfb.qualityLevel = 7;
   rfb.compressionLevel = 2;
   rfb.focusOnClick = true;
@@ -215,6 +219,30 @@ function connect() {
   rfb.addEventListener("disconnect", onDisconnect);
   rfb.addEventListener("clipboard", onRemoteClipboard);
 }
+
+// Windows display scaling (125 %, 150 %) gives the window a fractional CSS
+// size such as 1229.6 x 749.6. noVNC 1.6 compares that size with the remote
+// screen's whole-pixel size, never sees them match and asks for a resize every
+// 100 ms. Keeping the screen box in whole pixels ends that loop.
+function fitScreen() {
+  const box = document.documentElement.getBoundingClientRect();
+  screen.style.width = `${Math.floor(box.width)}px`;
+  screen.style.height = `${Math.floor(box.height)}px`;
+}
+fitScreen();
+window.addEventListener("resize", fitScreen);
+
+// Every open tab of this workspace shares one remote screen. If all of them
+// set its size, a tab reconnecting or resizing in the background takes it
+// from the one in use (the remote browser re-lays out and the active tab gets
+// scrollbars). Only the focused tab sets the size; the others scale to fit.
+function claimRemoteSize() {
+  if (!rfb) return;
+  // Setting it to true asks for this window's size again.
+  rfb.resizeSession = document.hasFocus();
+}
+window.addEventListener("focus", claimRemoteSize);
+window.addEventListener("blur", claimRemoteSize);
 
 function onConnect() {
   retryDelay = 1000;
