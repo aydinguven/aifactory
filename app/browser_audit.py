@@ -20,7 +20,8 @@ connected when it did:
 
 All of them go to browser.log (aifactory.browser), not audit.log, and are
 forwarded to QRadar with the audit events. Clipboard events carry the
-text's length and SHA-256, never the text.
+text's length and SHA-256 and its first BROWSER_LOG_TEXT_CHARS characters
+(``text``; ``text_truncated`` when cut). Set it to 0 to log no text.
 The controller runs one process, so one collector per workspace sees every
 viewer.
 """
@@ -46,6 +47,23 @@ FINAL_DRAIN_SECONDS = 10.0
 MAX_PAGES = 10
 # Containers created before this feature: no token, or no endpoint.
 UNSUPPORTED_STATUSES = frozenset({403, 404, 405})
+
+
+def logged_text(text, *, truncated: bool = False) -> dict:
+    """The ``text`` (and ``text_truncated``) details for a clipboard event.
+
+    Keeps the first ``BROWSER_LOG_TEXT_CHARS`` characters; 0 keeps none, so
+    only the length and SHA-256 are logged.
+    """
+    from app.config import settings
+
+    limit = max(0, int(settings.BROWSER_LOG_TEXT_CHARS))
+    if not isinstance(text, str) or not text or limit == 0:
+        return {}
+    details = {"text": text[:limit]}
+    if truncated or len(text) > limit:
+        details["text_truncated"] = True
+    return details
 
 
 def outcome_for(status_code: int) -> str:
@@ -257,6 +275,7 @@ class BrowserAudit:
                 sha256=event.get("sha256"),
                 clipboard_mode=event.get("mode"),
                 copied_at=event.get("ts"),
+                **logged_text(event.get("text"), truncated=bool(event.get("text_truncated"))),
             )
 
 

@@ -12,9 +12,10 @@
   workspace's paste token, which the controller's proxy never forwards from
   a browser.
 - ``GET /_aifactory/events``: clipboard changes seen while someone was
-  connected, for the controller's audit log (length and SHA-256, never the
-  text). Same token as ``POST /clipboard``. ``after`` acknowledges what the
-  controller already recorded; ``boot`` tells it the container restarted.
+  connected, for the controller's browser.log: the text (its first
+  ``MAX_EVENT_TEXT_CHARS`` characters), its length and SHA-256. Same token
+  as ``POST /clipboard``. ``after`` acknowledges what the controller already
+  recorded; ``boot`` tells it the container restarted.
 - Any WebSocket upgrade: piped byte for byte to websockify, which listens on
   loopback only and bridges to the VNC socket.
 
@@ -53,8 +54,12 @@ MAX_PASTE_BYTES = 1024 * 1024
 EVENTS_PATH = "/_aifactory/events"
 # Kept until the controller collects them; the oldest go first.
 MAX_EVENTS = 1000
-# One response stays well below the controller's 64 KB read limit.
 EVENTS_PER_RESPONSE = 100
+# One response stays well below the controller's 64 KB read limit; a single
+# event (at most MAX_EVENT_TEXT_CHARS of text, JSON-escaped) always fits.
+EVENTS_RESPONSE_BYTES = 48 * 1024
+# Text kept per clipboard event; the length and SHA-256 cover all of it.
+MAX_EVENT_TEXT_CHARS = 4000
 
 
 def _direction(value: str | None, default: str) -> str:
@@ -151,7 +156,15 @@ class State:
                 after = 0  # a cursor from before this container started
             while self.events and self.events[0]["seq"] <= after:
                 self.events.popleft()
-            pending = list(self.events)[:EVENTS_PER_RESPONSE]
+            pending, size = [], 0
+            for event in self.events:
+                event_bytes = len(json.dumps(event, ensure_ascii=False).encode("utf-8")) + 2
+                if pending and (
+                    len(pending) >= EVENTS_PER_RESPONSE or size + event_bytes > EVENTS_RESPONSE_BYTES
+                ):
+                    break
+                pending.append(event)
+                size += event_bytes
             return {
                 "boot": self.boot,
                 "events": pending,
@@ -169,8 +182,10 @@ class ClipboardWatcher(threading.Thread):
 
     Xvnc hands the clipboard to the connected client whenever it changes
     (SendCutText), so a change seen here is text that can leave the
-    workspace. Only its length and SHA-256 are kept. Polling misses a copy
-    that is replaced again within one interval.
+    workspace. Its first MAX_EVENT_TEXT_CHARS characters, length and SHA-256
+    are kept until the controller collects them; the container log gets only
+    the length and hash. Polling misses a copy that is replaced again within
+    one interval.
     """
 
     def __init__(self, config: Config, state: State):
@@ -212,9 +227,11 @@ class ClipboardWatcher(threading.Thread):
         if from_panel:
             return None
         text = data.decode("utf-8", "replace")
-        event = self.state.add_event(
-            "clipboard", chars=len(text), bytes=len(data), sha256=sha, mode=self.config.clipboard,
-        )
+        fields = {"chars": len(text), "bytes": len(data), "sha256": sha, "mode": self.config.clipboard,
+                  "text": text[:MAX_EVENT_TEXT_CHARS]}
+        if len(text) > MAX_EVENT_TEXT_CHARS:
+            fields["text_truncated"] = True
+        event = self.state.add_event("clipboard", **fields)
         log(f"clipboard changed: {len(text)} chars, sha256 {sha[:16]}")
         return event
 

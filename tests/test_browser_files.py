@@ -302,8 +302,38 @@ def test_clipboard_watcher_records_new_text_only_while_watched_and_skips_panel_p
         assert [item["sha256"] for item in payload["events"]] == [
             hashlib.sha256(text).hexdigest(), hashlib.sha256(b"ikinci").hexdigest(),
         ]
-        # The text itself is never kept.
-        assert "gizli" not in json.dumps(payload, ensure_ascii=False)
+        assert [item["text"] for item in payload["events"]] == ["gizli özet", "ikinci"]
+        assert not any("text_truncated" in item for item in payload["events"])
+
+        # Long text: the event keeps its start, the hash covers all of it.
+        long_text = "x" * (server_module.MAX_EVENT_TEXT_CHARS + 10)
+        sink.write_bytes(long_text.encode())
+        event = watcher.check()
+        assert event["text"] == long_text[: server_module.MAX_EVENT_TEXT_CHARS]
+        assert event["text_truncated"] is True and event["chars"] == len(long_text)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_event_replies_stay_under_the_controller_read_limit(tmp_path):
+    server, base, _ = start(tmp_path, paste_token="s3cret")
+    try:
+        # Worst case per event: 4-byte characters and JSON-escaped quotes.
+        text = "😀\"" * (server_module.MAX_EVENT_TEXT_CHARS // 2)
+        for _ in range(30):
+            server.state.add_event("clipboard", chars=len(text), bytes=0, sha256="a" * 64, mode="out", text=text)
+        boot, after, seen = "", 0, 0
+        while True:
+            query = urllib.parse.urlencode({"after": after, "boot": boot})
+            status, _, body = request(f"{base}/_aifactory/events?{query}", headers=TOKEN)
+            assert status == 200 and len(body) < 64 * 1024
+            payload = json.loads(body)
+            if not payload["events"]:
+                break
+            boot, after = payload["boot"], payload["events"][-1]["seq"]
+            seen += len(payload["events"])
+        assert seen == 30
     finally:
         server.shutdown()
         server.server_close()

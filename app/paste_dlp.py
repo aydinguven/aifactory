@@ -6,7 +6,8 @@ one-way out (``AIFACTORY_BROWSER_CLIPBOARD=out``); the only way to paste in
 is the side panel's "Tarayıcıya gönder", which calls
 ``POST /api/workspaces/{id}/clipboard``. That route asks :func:`check_paste`
 before the text reaches the remote browser and records every attempt in
-browser.log (length and SHA-256, never the text itself).
+browser.log (length, SHA-256 and the first BROWSER_LOG_TEXT_CHARS
+characters of the text).
 
 Connect the organization's DLP here: return ``PasteDecision(False, reason)``
 to refuse a paste; ``reason`` is shown to the user. Raising an exception

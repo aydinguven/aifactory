@@ -22,6 +22,10 @@ class Settings(BaseSettings):
     LOG_DIR: str = "/var/log/aifactory"
     LOG_LEVEL: str = ""
     LOG_CONSOLE_LEVEL: str = ""
+    # Characters of clipboard text copied out of or pasted into a browser
+    # workspace that browser.log keeps (app/browser_audit.py); 0 keeps only
+    # the length and SHA-256.
+    BROWSER_LOG_TEXT_CHARS: int = 4000
     
     # Security
     SECRET_KEY: str = "aifactory-super-secret-key-change-in-production-1234567890"

@@ -1003,13 +1003,15 @@ async def paste_into_browser_workspace(
     """Put text on a browser workspace's clipboard after the DLP check.
 
     The only way into the remote browser for text from the user's PC: the
-    VNC clipboard only flows out. Every attempt is audited with the text's
-    length and SHA-256, never the text itself (app/paste_dlp.py).
+    VNC clipboard only flows out. Every attempt, refused ones too, goes to
+    browser.log with the text's length, SHA-256 and first
+    BROWSER_LOG_TEXT_CHARS characters (app/browser_audit.py).
     """
     import hashlib
 
     from app.agents.manager import AgentCommandError, AgentUnavailable
     from app.audit import browser_event, client_ip, mark_audited
+    from app.browser_audit import logged_text
     from app.paste_dlp import PasteDecision, check_paste
     from app.proxy.router import PASTE_TOKEN_HEADER, request_workspace
 
@@ -1036,6 +1038,7 @@ async def paste_into_browser_workspace(
         "target": workspace.id,
         "chars": len(text),
         "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+        **logged_text(text),
     }
     mark_audited(request)
     try:

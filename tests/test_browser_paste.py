@@ -73,8 +73,29 @@ async def test_allowed_paste_reaches_the_container_with_the_token_and_is_audited
     events = [record.event for record in caplog.records if getattr(record, "event", {}).get("action") == "workspace.browser_paste"]
     assert events and events[-1]["outcome"] == "success"
     assert events[-1]["details"]["sha256"] == hashlib.sha256(text.encode()).hexdigest()
-    # The audit log never holds the pasted text.
-    assert all(text not in record.getMessage() and text not in str(getattr(record, "event", "")) for record in caplog.records)
+    # browser.log keeps the text; audit.log does not.
+    assert events[-1]["details"]["text"] == text
+    assert "text_truncated" not in events[-1]["details"]
+    assert all(text not in str(getattr(record, "event", "")) for record in caplog.records if record.name == "aifactory.audit")
+
+
+@pytest.mark.asyncio
+async def test_pasted_text_is_cut_to_the_configured_length_or_left_out(
+    client, db_session, container, caplog, monkeypatch
+):
+    from app.config import settings
+
+    _, owner = await _register(client, db_session, "paste-limit")
+    workspace_id = await _workspace(client, owner)
+    monkeypatch.setattr(settings, "BROWSER_LOG_TEXT_CHARS", 5)
+    with caplog.at_level(logging.INFO, logger=BROWSER_LOGGER):
+        assert (await client.post(f"/api/workspaces/{workspace_id}/clipboard", headers=owner, json={"text": "123456789"})).status_code == 200
+        monkeypatch.setattr(settings, "BROWSER_LOG_TEXT_CHARS", 0)
+        assert (await client.post(f"/api/workspaces/{workspace_id}/clipboard", headers=owner, json={"text": "gizli"})).status_code == 200
+    cut, hidden = [record.event["details"] for record in caplog.records
+                   if getattr(record, "event", {}).get("action") == "workspace.browser_paste"]
+    assert cut["text"] == "12345" and cut["text_truncated"] is True and cut["chars"] == 9
+    assert "text" not in hidden and hidden["sha256"] == hashlib.sha256(b"gizli").hexdigest()
 
 
 @pytest.mark.asyncio

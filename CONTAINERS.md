@@ -151,8 +151,8 @@ image regularly** to pick up browser fixes.
   It calls `POST /api/workspaces/{id}/clipboard` on the controller, which asks
   `app/paste_dlp.py:check_paste` (connect the organization's DLP there; it
   allows everything until then, and an exception refuses), writes a
-  `workspace.browser_paste` audit event with the text's length and SHA-256
-  (never the text), and only then puts the text on the remote clipboard with
+  `workspace.browser_paste` event to `browser.log` with the text (see
+  **Audit** below), and only then puts the text on the remote clipboard with
   `xclip`; the user presses Ctrl+V in Chromium. The container accepts that
   request only with the workspace's `AIFACTORY_BROWSER_PASTE_TOKEN` (set by
   the worker from the workspace token, unset before Chromium starts), and the
@@ -182,8 +182,8 @@ image regularly** to pick up browser fixes.
   panel pastes (`workspace.browser_paste`) and text copied out through the
   clipboard (`workspace.browser.clipboard_copy`). Copies travel inside the VNC
   stream, so `server.py` polls the X clipboard once a second while someone is
-  connected and keeps each new text's length and SHA-256 (never the text);
-  the controller collects them every 5 seconds from
+  connected and keeps each new text (its first 4000 characters), length and
+  SHA-256 until collected; the controller collects them every 5 seconds from
   `GET /_aifactory/events` (workspace token required) and records them with
   the connected user(s). Polling misses a copy that is replaced within the
   same second. With the clipboard `both` or `in`, a change can also be text
@@ -191,7 +191,10 @@ image regularly** to pick up browser fixes.
   was active. If the controller restarts while someone is connected, copies
   it had not collected yet are recorded at the next connection, under that
   viewer's name. Workspaces created before 3.58.0 report no
-  clipboard events: rebuild the image and recreate them.
+  clipboard events, and those created on the 3.58.0 image report copies
+  without their text: rebuild the image and recreate them. The logged text
+  length is `BROWSER_LOG_TEXT_CHARS` in `controller.env` (default 4000, `0`
+  logs only the length and SHA-256); see [LOGGING.md](LOGGING.md).
 - **Sandbox**: Chromium runs with `--no-sandbox`, because rootless Podman's
   default seccomp profile does not allow its sandbox namespaces. The container
   (non-root, no `sudo`, one per user) is the isolation boundary.

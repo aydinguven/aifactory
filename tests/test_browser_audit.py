@@ -137,12 +137,16 @@ class FakeContainer:
         assert headers[proxy.PASTE_TOKEN_HEADER] == workspace.workspace_token
         params = parse_qs(query)
         payload = self.state.take_events(int(params["after"][0]), params.get("boot", [""])[0])
-        return 200, json.dumps(payload).encode()
+        body = json.dumps(payload, ensure_ascii=False).encode()
+        # request_workspace reads at most this much of a reply.
+        return 200, body[: proxy.MAX_INTERNAL_RESPONSE_BYTES]
 
     def copy(self, text):
         data = text.encode()
         return self.state.add_event(
             "clipboard", chars=len(text), bytes=len(data), sha256=hashlib.sha256(data).hexdigest(), mode="out",
+            text=text[: server_module.MAX_EVENT_TEXT_CHARS],
+            **({"text_truncated": True} if len(text) > server_module.MAX_EVENT_TEXT_CHARS else {}),
         )
 
 
@@ -215,7 +219,7 @@ async def test_viewer_sessions_and_clipboard_copies_are_audited(client, db_sessi
     # or in the container (acknowledged).
     assert workspace_id not in browser_audit._collectors
     assert not container.state.events
-    assert "ilk kopya" not in " ".join(str(record.__dict__) for record in caplog.records)
+    assert [copy["details"]["text"] for copy in copies] == ["ilk kopya", "son kopya"]
 
     # The next viewer is not credited with the previous session's copies.
     _, admin_token = await _register(client, db_session, "viewer-next")
@@ -227,6 +231,36 @@ async def test_viewer_sessions_and_clipboard_copies_are_audited(client, db_sessi
         release.set()
         await asyncio.wait_for(task, 3)
     assert len(_audited(caplog, "workspace.browser.clipboard_copy")) == 2
+
+
+@pytest.mark.asyncio
+async def test_long_copies_are_collected_in_replies_that_fit_and_logged_cut(client, db_session, monkeypatch, caplog):
+    from app.config import settings
+
+    _, token = await _register(client, db_session, "long-copies")
+    workspace_id = await _running_workspace(client, db_session, token)
+    container = FakeContainer()
+    monkeypatch.setattr(proxy, "request_workspace", container.request)
+    monkeypatch.setattr(browser_audit, "poll_seconds", 0.05)
+    monkeypatch.setattr(settings, "BROWSER_LOG_TEXT_CHARS", 3000)
+
+    # 4-byte characters and quotes: the worst case for the JSON reply size.
+    texts = [f"{index}" + "😀\"" * 3000 for index in range(25)]
+    for text in texts:
+        container.copy(text)
+    with caplog.at_level(logging.INFO, logger=BROWSER_LOGGER):
+        task, release = await _open_viewer(db_session, workspace_id, token)
+        await _until(lambda: len(_audited(caplog, "workspace.browser.clipboard_copy")) == len(texts), timeout=5)
+        release.set()
+        await asyncio.wait_for(task, 3)
+
+    copies = _audited(caplog, "workspace.browser.clipboard_copy")
+    assert [copy["details"]["sha256"] for copy in copies] == [
+        hashlib.sha256(text.encode()).hexdigest() for text in texts
+    ]
+    assert all(copy["details"]["text"] == text[:3000] and copy["details"]["text_truncated"] is True
+               for copy, text in zip(copies, texts))
+    assert copies[0]["details"]["chars"] == len(texts[0])
 
 
 @pytest.mark.asyncio

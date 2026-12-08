@@ -93,11 +93,23 @@ instead of `audit.log`. The lines have the same JSON shape as audit events.
 |---|---|
 | `workspace.browser.connect`, `workspace.browser.disconnect` | Someone opened or closed a browser workspace's screen. `actor` is the signed-in user (an admin opening another user's workspace is recorded as the admin), `details.owner_id` the workspace owner; disconnect adds `duration_seconds`. |
 | `workspace.browser.file_upload`, `workspace.browser.file_download` | A file sent into or taken out of a browser workspace through its panel: `file`, `bytes`, `status`. A download is recorded when it starts. |
-| `workspace.browser.clipboard_copy` | Text copied in a browser workspace while someone was connected, so it could reach their PC. `chars`, `bytes`, `sha256` (never the text), `copied_at`, `clipboard_mode`; `actor` lists the connected users. Collected from the container every 5 seconds; see [CONTAINERS.md](CONTAINERS.md). |
-| `workspace.browser_paste` | Text sent into a browser workspace through the panel, after the DLP check: `chars`, `sha256`; `denied` when the DLP refused it. |
+| `workspace.browser.clipboard_copy` | Text copied in a browser workspace while someone was connected, so it could reach their PC. `text`, `chars`, `bytes`, `sha256`, `copied_at`, `clipboard_mode`; `actor` lists the connected users. Collected from the container every 5 seconds; see [CONTAINERS.md](CONTAINERS.md). |
+| `workspace.browser_paste` | Text sent into a browser workspace through the panel, after the DLP check: `text`, `chars`, `sha256`; `denied` when the DLP refused it (the refused text is logged too). |
+
+**Clipboard text.** `text` holds the first `BROWSER_LOG_TEXT_CHARS`
+characters (default 4000) of the copied or pasted text; `text_truncated` is
+`true` when it was cut. `chars`, `bytes` and `sha256` always describe the
+whole text, so a known text can still be found by its SHA-256. Copied text
+can contain passwords and personal data: restrict who can read
+`browser.log` and the QRadar log source accordingly. To log only the length
+and hash, set `BROWSER_LOG_TEXT_CHARS=0` in `/etc/aifactory/controller.env`
+and restart `aifactory-controller`. The container itself keeps at most 4000
+characters per copy, so a larger value has no effect on copies.
 
 Forwarding sends them together with the audit events (the same **audit**
-switch), with `cat=browser` and the action as the LEEF event ID.
+switch), with `cat=browser` and the action as the LEEF event ID. LEEF cuts
+each attribute (here `detail_text`) to 3000 characters and each event to
+8 KB, so QRadar may receive less text than `browser.log` holds.
 
 ## Forwarding
 
