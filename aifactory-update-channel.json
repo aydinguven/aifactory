@@ -1,10 +1,10 @@
 {
   "format": 1,
-  "version": "3.57.3",
+  "version": "3.58.0",
   "bundle": {
-    "filename": "aifactory-platform-update-v3.57.3-ea731602a63d.tar.gz",
-    "url": "https://github.com/aydinguven/aifactory/releases/download/v3.57.3/aifactory-platform-update-v3.57.3-ea731602a63d.tar.gz",
-    "sha256": "70d29ccfc22109441329ac97863d751a802150df1e45fd12a0a3d911762454dc",
-    "size": 964248435
+    "filename": "aifactory-platform-update-v3.58.0-758e53e94525.tar.gz",
+    "url": "https://github.com/aydinguven/aifactory/releases/download/v3.58.0/aifactory-platform-update-v3.58.0-758e53e94525.tar.gz",
+    "sha256": "9e971bc9535c6040f9d188c7194bf54e1231535e8ef7a39301e1b6960b9c2578",
+    "size": 964251363
   }
 }
