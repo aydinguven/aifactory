@@ -8,7 +8,7 @@ from sqlalchemy import update
 
 import app.paste_dlp as paste_dlp
 import app.proxy.router as proxy_router
-from app.log_forwarding import AUDIT_LOGGER
+from app.log_forwarding import BROWSER_LOGGER
 from app.models.user import User, UserRole
 from app.paste_dlp import PasteDecision
 
@@ -61,7 +61,7 @@ async def test_allowed_paste_reaches_the_container_with_the_token_and_is_audited
     workspace_id = await _workspace(client, owner)
     text = "Merhaba, bu bir deneme metnidir."
 
-    with caplog.at_level(logging.INFO, logger=AUDIT_LOGGER):
+    with caplog.at_level(logging.INFO, logger=BROWSER_LOGGER):
         response = await client.post(f"/api/workspaces/{workspace_id}/clipboard", headers=owner, json={"text": text})
 
     assert response.status_code == 200, response.text

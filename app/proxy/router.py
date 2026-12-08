@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import hmac
+import time
 from app.agents.transfers import upload_transfer, abort_transfer
 import base64
 import logging
@@ -489,6 +490,7 @@ async def request_workspace(
     path: str,
     body: bytes = b"",
     headers: dict[str, str] | None = None,
+    query: str = "",
 ) -> tuple[int, bytes]:
     """One controller-originated HTTP request to the workspace's main port.
 
@@ -505,7 +507,7 @@ async def request_workspace(
         "custom_port": None,
         "method": method,
         "path": path,
-        "query": "",
+        "query": query,
         "headers": dict(headers or {}),
         "body": "",
     }
@@ -545,6 +547,7 @@ async def proxy_remote_websocket(
     workspace: Workspace,
     path: str,
     custom_port: int | None = None,
+    on_connected=None,
 ) -> None:
     if not workspace.node_id:
         raise RuntimeError("Remote proxy için node_id gereklidir.")
@@ -577,6 +580,8 @@ async def proxy_remote_websocket(
         # A worker predating subprotocol support, or a confused upstream.
         negotiated = None
     await websocket.accept(subprotocol=negotiated)
+    if on_connected is not None:
+        on_connected()
 
     async def forward_to_worker():
         try:
@@ -683,9 +688,53 @@ async def proxy_http_request(
     if request.method in {"GET", "HEAD"} and (icon := ide_icon_override(path)):
         return icon
     upstream_path = get_upstream_path(workspace.id, workspace.template_id, path)
-    return await proxy_remote_http(
+    response = await proxy_remote_http(
         workspace, request, upstream_path, cookie_path=f"/proxy/{workspace.id}/"
     )
+    await _audit_browser_file_transfer(db, workspace, request, path, current_user, response)
+    return response
+
+
+# The browser workspace's file panel: PUT uploads into, GET downloads from
+# its Downloads folder. The bare GET files listing is polled every few
+# seconds and is not recorded.
+_BROWSER_FILE_ACTIONS = {
+    "PUT": "workspace.browser.file_upload",
+    "GET": "workspace.browser.file_download",
+}
+
+
+async def _audit_browser_file_transfer(db, workspace, request, path, current_user, response) -> None:
+    action = _BROWSER_FILE_ACTIONS.get(request.method)
+    name = path[len("files/"):] if path.startswith("files/") else ""
+    # Anything else is the "starting" page of an unreachable worker.
+    if action is None or not name or current_user is None or not isinstance(response, StreamingResponse):
+        return
+    from app.audit import browser_event, client_ip
+    from app.browser_audit import is_browser_workspace, outcome_for
+
+    if not await is_browser_workspace(db, workspace):
+        return
+    status_code = int(getattr(response, "status_code", 0) or 0)
+    if request.method == "PUT":
+        size = request.headers.get("content-length")
+    else:
+        size = response.headers.get("content-length") if status_code < 400 else None
+    try:
+        browser_event(
+            action,
+            outcome=outcome_for(status_code) if status_code else "failure",
+            actor=current_user.username,
+            actor_role=getattr(current_user.role, "value", str(current_user.role)),
+            src_ip=client_ip(request),
+            target=workspace.id,
+            owner_id=workspace.user_id,
+            file=name,
+            bytes=int(size) if size and size.isdigit() else None,
+            status=status_code,
+        )
+    except Exception:  # noqa: BLE001 - auditing must not break the transfer
+        logger.warning("Browser file audit failed for workspace=%s", workspace.id, exc_info=True)
 
 
 @proxy_router.websocket("/{workspace_id}/{path:path}")
@@ -753,6 +802,27 @@ async def proxy_websocket(
     else:
         upstream_path = get_upstream_path(workspace.id, workspace.template_id, path)
 
+    # Browser workspaces: record who watches the remote Chromium (the VNC
+    # socket is the only WebSocket on their main port) and collect its
+    # clipboard events meanwhile; see app/browser_audit.py.
+    viewer = None
+    if custom_port is None and not using_share and current_user is not None:
+        from app.audit import client_ip
+        from app.browser_audit import is_browser_workspace, viewer_for
+
+        if await is_browser_workspace(db, workspace):
+            viewer = viewer_for(current_user, client_ip(websocket))
+    audit_session: dict = {}
+
+    def browser_connected() -> None:
+        from app.browser_audit import browser_audit
+
+        try:
+            audit_session["id"] = browser_audit.open(workspace, viewer)
+            audit_session["started"] = time.monotonic()
+        except Exception:  # noqa: BLE001 - auditing must not break the session
+            logger.warning("Browser connect audit failed for workspace=%s", workspace_id, exc_info=True)
+
     async def watch_share():
         # Recheck grants during long-lived sockets so revoke/expiry closes access.
         while True:
@@ -774,7 +844,13 @@ async def proxy_websocket(
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
         else:
-            await proxy_remote_websocket(websocket, workspace, upstream_path, custom_port=custom_port)
+            await proxy_remote_websocket(
+                websocket,
+                workspace,
+                upstream_path,
+                custom_port=custom_port,
+                on_connected=browser_connected if viewer is not None else None,
+            )
     except Exception as exc:
         logger.warning(
             "Worker WebSocket proxy closed for workspace=%s path=%s: %s",
@@ -791,6 +867,18 @@ async def proxy_websocket(
             await websocket.close(code=close_code, reason=close_reason)
         except Exception:
             pass
+        if "id" in audit_session:
+            from app.browser_audit import browser_audit
+
+            try:
+                await browser_audit.close(
+                    workspace,
+                    audit_session["id"],
+                    started=audit_session["started"],
+                    close_code=close_code,
+                )
+            except Exception:  # noqa: BLE001
+                logger.warning("Browser disconnect audit failed for workspace=%s", workspace_id, exc_info=True)
 
 
 @proxy_router.api_route(

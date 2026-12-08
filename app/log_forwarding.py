@@ -28,6 +28,8 @@ LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
 
 AUDIT_LOGGER = "aifactory.audit"
 ACCESS_LOGGER = "aifactory.access"
+# What crosses between users' PCs and browser workspaces (browser.log).
+BROWSER_LOGGER = "aifactory.browser"
 
 # local0. QRadar groups events by the syslog header host, not the facility.
 SYSLOG_FACILITY = 16
@@ -64,7 +66,8 @@ class ForwardingConfig:
     access: bool = False
 
     def accepts(self, category: str, levelno: int) -> bool:
-        if category == "audit":
+        # Browser transfer events are audit events kept in their own file.
+        if category in ("audit", "browser"):
             return self.audit
         if category == "access":
             return self.access
@@ -82,6 +85,8 @@ def record_category(record: logging.LogRecord) -> str:
         return "audit"
     if name == ACCESS_LOGGER or name.startswith(ACCESS_LOGGER + "."):
         return "access"
+    if name == BROWSER_LOGGER or name.startswith(BROWSER_LOGGER + "."):
+        return "browser"
     return "app"
 
 
@@ -175,7 +180,7 @@ class SyslogFormatter:
 
     def event_id(self, record: logging.LogRecord, category: str) -> str:
         event = getattr(record, "event", None)
-        if category == "audit" and isinstance(event, dict) and event.get("action"):
+        if category in ("audit", "browser") and isinstance(event, dict) and event.get("action"):
             return str(event["action"])
         if category == "access":
             return "http.request"

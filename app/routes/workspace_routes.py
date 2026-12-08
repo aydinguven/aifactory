@@ -1009,7 +1009,7 @@ async def paste_into_browser_workspace(
     import hashlib
 
     from app.agents.manager import AgentCommandError, AgentUnavailable
-    from app.audit import audit_event, client_ip, mark_audited
+    from app.audit import browser_event, client_ip, mark_audited
     from app.paste_dlp import PasteDecision, check_paste
     from app.proxy.router import PASTE_TOKEN_HEADER, request_workspace
 
@@ -1044,7 +1044,7 @@ async def paste_into_browser_workspace(
         logger.exception("Paste DLP check failed for workspace %s", workspace.id)
         decision = PasteDecision(False, "Metin denetlenemedi, gönderilmedi. Daha sonra yeniden deneyin.")
     if not decision.allowed:
-        audit_event("workspace.browser_paste", outcome="denied", reason=decision.reason, **audit)
+        browser_event("workspace.browser_paste", outcome="denied", reason=decision.reason, **audit)
         raise HTTPException(
             status_code=403,
             detail=decision.reason or "Bu metin kurum politikası gereği tarayıcıya gönderilemez.",
@@ -1059,17 +1059,17 @@ async def paste_into_browser_workspace(
             {PASTE_TOKEN_HEADER: workspace.workspace_token, "Content-Type": "text/plain; charset=utf-8"},
         )
     except (AgentUnavailable, AgentCommandError, TimeoutError) as exc:
-        audit_event("workspace.browser_paste", outcome="failure", reason=str(exc), **audit)
+        browser_event("workspace.browser_paste", outcome="failure", reason=str(exc), **audit)
         raise HTTPException(status_code=502, detail="Tarayıcıya ulaşılamadı, metin gönderilmedi.") from exc
     if status_code == 403:
         # Containers created before panel paste have no token.
-        audit_event("workspace.browser_paste", outcome="failure", reason="no paste token", **audit)
+        browser_event("workspace.browser_paste", outcome="failure", reason="no paste token", **audit)
         raise HTTPException(
             status_code=409,
             detail="Bu workspace panelden yapıştırmayı desteklemiyor. Yöneticinizden workspace'i yeniden oluşturmasını isteyin.",
         )
     if status_code != 200:
-        audit_event("workspace.browser_paste", outcome="failure", reason=f"container {status_code}", **audit)
+        browser_event("workspace.browser_paste", outcome="failure", reason=f"container {status_code}", **audit)
         raise HTTPException(status_code=502, detail="Metin tarayıcı panosuna konamadı.")
-    audit_event("workspace.browser_paste", **audit)
+    browser_event("workspace.browser_paste", **audit)
     return {"chars": len(text)}

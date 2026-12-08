@@ -11,6 +11,10 @@
   when pasting into the workspace is otherwise closed); it needs the
   workspace's paste token, which the controller's proxy never forwards from
   a browser.
+- ``GET /_aifactory/events``: clipboard changes seen while someone was
+  connected, for the controller's audit log (length and SHA-256, never the
+  text). Same token as ``POST /clipboard``. ``after`` acknowledges what the
+  controller already recorded; ``boot`` tells it the container restarted.
 - Any WebSocket upgrade: piped byte for byte to websockify, which listens on
   loopback only and bridges to the VNC socket.
 
@@ -19,18 +23,23 @@ Standard library only: the image's python3 comes with websockify.
 
 from __future__ import annotations
 
+import collections
+import hashlib
 import hmac
 import http.server
 import json
 import os
+import secrets
 import select
 import socket
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import urllib.parse
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 CHUNK = 1024 * 1024
@@ -41,6 +50,11 @@ UPLOAD_PREFIX = ".aifactory-upload-"
 WRITE_HEADER = "X-AIFactory-Files"
 PASTE_TOKEN_HEADER = "X-AIFactory-Paste-Token"
 MAX_PASTE_BYTES = 1024 * 1024
+EVENTS_PATH = "/_aifactory/events"
+# Kept until the controller collects them; the oldest go first.
+MAX_EVENTS = 1000
+# One response stays well below the controller's 64 KB read limit.
+EVENTS_PER_RESPONSE = 100
 
 
 def _direction(value: str | None, default: str) -> str:
@@ -59,6 +73,11 @@ class Config:
     # Set per workspace by the worker; empty disables POST /clipboard.
     paste_token: str = ""
     clipboard_command: tuple[str, ...] = ("xclip", "-selection", "clipboard", "-in")
+    # Prints the clipboard as text; fails while it is empty or holds no text.
+    clipboard_read_command: tuple[str, ...] = (
+        "xclip", "-selection", "clipboard", "-out", "-target", "UTF8_STRING",
+    )
+    clipboard_poll_seconds: float = 1.0
 
     @property
     def panel_paste(self) -> bool:
@@ -90,6 +109,123 @@ def log(message: str) -> None:
     print(f"aifactory-browser: {message}", file=sys.stderr, flush=True)
 
 
+def utc_now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+@dataclass
+class State:
+    """What the request handlers and the clipboard watcher share."""
+
+    boot: str = field(default_factory=lambda: secrets.token_hex(8))
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    # Open VNC WebSockets: the clipboard only leaves while someone watches.
+    viewers: int = 0
+    events: collections.deque = field(default_factory=lambda: collections.deque(maxlen=MAX_EVENTS))
+    seq: int = 0
+    dropped: int = 0
+    # Panel pastes the controller already audited; not copies out.
+    panel_pastes: collections.deque = field(default_factory=lambda: collections.deque(maxlen=20))
+
+    def add_viewer(self, delta: int) -> None:
+        with self.lock:
+            self.viewers = max(0, self.viewers + delta)
+
+    def has_viewers(self) -> bool:
+        with self.lock:
+            return self.viewers > 0
+
+    def add_event(self, kind: str, **fields) -> dict:
+        with self.lock:
+            self.seq += 1
+            if len(self.events) == self.events.maxlen:
+                self.dropped += 1
+            event = {"seq": self.seq, "ts": utc_now(), "type": kind, **fields}
+            self.events.append(event)
+            return event
+
+    def take_events(self, after: int, boot: str) -> dict:
+        """Forget what the controller acknowledged and return what follows."""
+        with self.lock:
+            if boot != self.boot:
+                after = 0  # a cursor from before this container started
+            while self.events and self.events[0]["seq"] <= after:
+                self.events.popleft()
+            pending = list(self.events)[:EVENTS_PER_RESPONSE]
+            return {
+                "boot": self.boot,
+                "events": pending,
+                "more": len(self.events) > len(pending),
+                "dropped": self.dropped,
+            }
+
+
+def digest(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+class ClipboardWatcher(threading.Thread):
+    """Records each new clipboard text while a viewer is connected.
+
+    Xvnc hands the clipboard to the connected client whenever it changes
+    (SendCutText), so a change seen here is text that can leave the
+    workspace. Only its length and SHA-256 are kept. Polling misses a copy
+    that is replaced again within one interval.
+    """
+
+    def __init__(self, config: Config, state: State):
+        super().__init__(name="clipboard-watcher", daemon=True)
+        self.config = config
+        self.state = state
+        self.last: str | None = None
+        self.stopped = threading.Event()
+
+    def read(self) -> bytes | None:
+        try:
+            result = subprocess.run(
+                self.config.clipboard_read_command,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=5,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if result.returncode != 0:
+            return None
+        return result.stdout
+
+    def check(self) -> dict | None:
+        """One poll; returns the event it recorded, if any."""
+        if not self.state.has_viewers():
+            return None
+        data = self.read()
+        # Empty, or not text (an image): keep the last value, so a read that
+        # fails once does not report the same text twice.
+        if not data:
+            return None
+        sha = digest(data)
+        if sha == self.last:
+            return None
+        self.last = sha
+        with self.state.lock:
+            from_panel = sha in self.state.panel_pastes
+        if from_panel:
+            return None
+        text = data.decode("utf-8", "replace")
+        event = self.state.add_event(
+            "clipboard", chars=len(text), bytes=len(data), sha256=sha, mode=self.config.clipboard,
+        )
+        log(f"clipboard changed: {len(text)} chars, sha256 {sha[:16]}")
+        return event
+
+    def run(self) -> None:
+        while not self.stopped.wait(self.config.clipboard_poll_seconds):
+            try:
+                self.check()
+            except Exception as exc:  # noqa: BLE001 - keep watching
+                log(f"clipboard watcher: {exc}")
+
+
 def clean_name(raw: str) -> str | None:
     """A plain file name inside the Downloads folder, or None."""
     name = urllib.parse.unquote(raw)
@@ -117,7 +253,7 @@ def numbered(name: str, index: int) -> str:
     return f"{stem} ({index}).{suffix}"
 
 
-def make_handler(config: Config):
+def make_handler(config: Config, state: State):
     class Handler(http.server.SimpleHTTPRequestHandler):
         server_version = "aifactory-browser"
         sys_version = ""
@@ -148,6 +284,9 @@ def make_handler(config: Config):
         def do_GET(self):
             if self._is_upgrade():
                 self._proxy_websocket()
+                return
+            if urllib.parse.urlsplit(self.path).path == EVENTS_PATH:
+                self._events()
                 return
             route = self._route()
             if route is None:
@@ -312,12 +451,28 @@ def make_handler(config: Config):
             log(f"file uploaded: {final} ({received} bytes)")
             self._send_json(201, {"name": final, "size": received})
 
+        def _token_ok(self) -> bool:
+            """The controller's own request: the proxy never forwards the token."""
+            supplied = self.headers.get(PASTE_TOKEN_HEADER, "")
+            return bool(config.paste_token) and hmac.compare_digest(
+                supplied.encode("utf-8"), config.paste_token.encode("utf-8")
+            )
+
+        def _events(self) -> None:
+            if not self._token_ok():
+                self._fail(403, "İstek reddedildi.")
+                return
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            try:
+                after = int(query.get("after", ["0"])[0])
+            except ValueError:
+                after = 0
+            boot = query.get("boot", [""])[0]
+            self._send_json(200, state.take_events(after, boot))
+
         def _paste(self) -> None:
             """Text from the controller (already DLP-checked) to the X clipboard."""
-            supplied = self.headers.get(PASTE_TOKEN_HEADER, "")
-            if not config.paste_token or not hmac.compare_digest(
-                supplied.encode("utf-8"), config.paste_token.encode("utf-8")
-            ):
+            if not self._token_ok():
                 self._fail(403, "İstek reddedildi.")
                 return
             try:
@@ -334,6 +489,8 @@ def make_handler(config: Config):
             except UnicodeDecodeError:
                 self._fail(400, "Metin UTF-8 değil.")
                 return
+            with state.lock:
+                state.panel_pastes.append(digest(data))
             try:
                 # xclip keeps serving the selection from a background child,
                 # so its output must not be a pipe this call waits on.
@@ -375,6 +532,7 @@ def make_handler(config: Config):
             head = [self.requestline]
             head += [f"{key}: {value}" for key, value in self.headers.items()]
             client = self.connection
+            state.add_viewer(1)
             try:
                 upstream.sendall(("\r\n".join(head) + "\r\n\r\n").encode("latin-1"))
                 sockets = [client, upstream]
@@ -388,6 +546,7 @@ def make_handler(config: Config):
             except OSError:
                 pass
             finally:
+                state.add_viewer(-1)
                 upstream.close()
 
     return Handler
@@ -396,19 +555,29 @@ def make_handler(config: Config):
 class Server(http.server.ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    state: State
 
 
-def make_server(config: Config, host: str, port: int) -> Server:
-    return Server((host, port), make_handler(config))
+def make_server(config: Config, host: str, port: int, state: State | None = None) -> Server:
+    state = state or State()
+    server = Server((host, port), make_handler(config, state))
+    server.state = state
+    return server
 
 
 def main() -> None:
     config = Config.from_env()
     port = int(os.environ.get("AIFACTORY_BROWSER_PORT", "6080"))
     server = make_server(config, "0.0.0.0", port)
+    # With "none" nothing crosses in either direction (no SendCutText), and
+    # without the token nobody could collect the events.
+    watching = config.clipboard != "none" and config.panel_paste
+    if watching:
+        ClipboardWatcher(config, server.state).start()
     log(
         f"listening on {port} (clipboard: {config.clipboard}, files: {config.files}, "
-        f"panel paste: {'on' if config.panel_paste else 'off'})"
+        f"panel paste: {'on' if config.panel_paste else 'off'}, "
+        f"clipboard audit: {'on' if watching else 'off'})"
     )
     server.serve_forever()
 

@@ -1,11 +1,13 @@
 """The browser workspace's front door: page, file transfers, WebSocket pipe."""
 
+import hashlib
 import importlib.util
 import json
 import socket
 import sys
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -149,6 +151,7 @@ def test_upload_switch_blocks_uploads(tmp_path):
 def test_websocket_upgrade_is_piped_to_websockify(tmp_path):
     backend = socket.create_server(("127.0.0.1", 0))
     seen = {}
+    checked = threading.Event()
 
     def websockify():
         connection, _ = backend.accept()
@@ -160,6 +163,8 @@ def test_websocket_upgrade_is_piped_to_websockify(tmp_path):
             connection.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n")
             seen["frame"] = connection.recv(4096)
             connection.sendall(b"pong")
+            # Stay connected until the test has looked at the viewer count.
+            checked.wait(5)
 
     threading.Thread(target=websockify, daemon=True).start()
     server, base, _ = start(tmp_path, websocket_port=backend.getsockname()[1])
@@ -176,6 +181,14 @@ def test_websocket_upgrade_is_piped_to_websockify(tmp_path):
             assert response.startswith(b"HTTP/1.1 101")
             client.sendall(b"ping")
             assert client.recv(4096) == b"pong"
+            # The clipboard watcher only polls while a viewer is connected.
+            assert server.state.has_viewers()
+            checked.set()
+        for _ in range(50):
+            if not server.state.has_viewers():
+                break
+            threading.Event().wait(0.05)
+        assert not server.state.has_viewers()
         assert seen["head"].startswith(b"GET /websockify HTTP/1.1\r\n")
         assert b"Sec-WebSocket-Key: abc" in seen["head"]
         assert seen["frame"] == b"ping"
@@ -200,6 +213,97 @@ def test_panel_paste_needs_the_workspace_token(tmp_path):
         status, _, body = request(f"{base}/clipboard", method="POST", data=text, headers=right)
         assert status == 200 and json.loads(body)["bytes"] == len(text)
         assert sink.read_bytes() == text
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+TOKEN = {"X-AIFactory-Paste-Token": "s3cret"}
+
+
+def events(base, after=0, boot="", headers=TOKEN):
+    query = urllib.parse.urlencode({"after": after, "boot": boot})
+    status, _, body = request(f"{base}/_aifactory/events?{query}", headers=headers)
+    return status, (json.loads(body) if status == 200 else None)
+
+
+def test_clipboard_events_need_the_token_and_are_forgotten_once_acknowledged(tmp_path):
+    server, base, _ = start(tmp_path, paste_token="s3cret")
+    try:
+        assert events(base, headers={})[0] == 403
+        assert events(base, headers={"X-AIFactory-Paste-Token": "nope"})[0] == 403
+        first = server.state.add_event("clipboard", chars=3, bytes=3, sha256="a" * 64, mode="out")
+        second = server.state.add_event("clipboard", chars=4, bytes=4, sha256="b" * 64, mode="out")
+
+        status, payload = events(base)
+        assert status == 200 and payload["more"] is False
+        assert [event["seq"] for event in payload["events"]] == [first["seq"], second["seq"]]
+        boot = payload["boot"]
+
+        _, payload = events(base, after=first["seq"], boot=boot)
+        assert [event["seq"] for event in payload["events"]] == [second["seq"]]
+        _, payload = events(base, after=second["seq"], boot=boot)
+        assert payload["events"] == []
+        # A cursor from an earlier container start acknowledges nothing here.
+        third = server.state.add_event("clipboard", chars=1, bytes=1, sha256="c" * 64, mode="out")
+        _, payload = events(base, after=99, boot="older")
+        assert [event["seq"] for event in payload["events"]] == [third["seq"]]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_events_endpoint_is_closed_without_a_token(tmp_path):
+    server, base, _ = start(tmp_path)
+    try:
+        assert events(base, headers={"X-AIFactory-Paste-Token": ""})[0] == 403
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_clipboard_watcher_records_new_text_only_while_watched_and_skips_panel_pastes(tmp_path):
+    server, base, _ = start(tmp_path, paste_token="s3cret")
+    sink = tmp_path / "remote-clipboard.txt"
+    # Stands in for `xclip -out`: fails while the clipboard is empty.
+    reader = (
+        sys.executable,
+        "-c",
+        f"import sys, pathlib; p = pathlib.Path({str(sink)!r}); "
+        "sys.exit(1) if not p.exists() else sys.stdout.buffer.write(p.read_bytes())",
+    )
+    config = server_module.Config(
+        web_root=tmp_path, files_dir=tmp_path, websocket_port=1,
+        paste_token="s3cret", clipboard_read_command=reader,
+    )
+    watcher = server_module.ClipboardWatcher(config, server.state)
+    try:
+        sink.write_bytes("gizli özet".encode("utf-8"))
+        assert watcher.check() is None  # nobody connected: nothing leaves
+        server.state.add_viewer(1)
+        event = watcher.check()
+        text = "gizli özet".encode("utf-8")
+        assert event["chars"] == len("gizli özet") and event["bytes"] == len(text)
+        assert event["sha256"] == hashlib.sha256(text).hexdigest() and event["mode"] == "out"
+        assert watcher.check() is None  # unchanged
+
+        # Panel paste text was audited by the controller; it is not a copy.
+        pasted = b"panelden gelen metin"
+        assert request(f"{base}/clipboard", method="POST", data=pasted, headers=TOKEN)[0] == 200
+        assert sink.read_bytes() == pasted
+        assert watcher.check() is None
+
+        sink.unlink()
+        assert watcher.check() is None  # empty or not text
+        sink.write_bytes(b"ikinci")
+        assert watcher.check()["sha256"] == hashlib.sha256(b"ikinci").hexdigest()
+
+        _, payload = events(base)
+        assert [item["sha256"] for item in payload["events"]] == [
+            hashlib.sha256(text).hexdigest(), hashlib.sha256(b"ikinci").hexdigest(),
+        ]
+        # The text itself is never kept.
+        assert "gizli" not in json.dumps(payload, ensure_ascii=False)
     finally:
         server.shutdown()
         server.server_close()

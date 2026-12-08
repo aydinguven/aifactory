@@ -13,6 +13,7 @@ not touched, so centrally managed host logging keeps working unchanged.
     app.log                        application and library records
     audit.log                      audit events
     access.log                     one line per HTTP request
+    browser.log                    browser workspace connections, files, clipboard
   worker/                          worker agent
     app.log
     audit.log
@@ -47,14 +48,15 @@ forwarding instead.
 - Rotated files older than the retention period are deleted. The default is
   14 days.
 - If a component directory grows past the size cap (default 1024 MB), the
-  oldest rotated files are deleted first. Audit files are deleted last.
+  oldest rotated files are deleted first. Audit and browser files are
+  deleted last.
 - The updater keeps the newest 30 run logs.
 
 ### Levels
 
 The application level (default INFO) applies to `aifactory.*` and Uvicorn.
 Libraries such as httpx and SQLAlchemy log only warnings unless the level is
-DEBUG. Audit and access records are always written.
+DEBUG. Audit, access and browser records are always written.
 
 Before the admin policy exists, `LOG_LEVEL` in `controller.env` or
 `worker.env` sets the level. If it is empty, a controller with `DEBUG=True`
@@ -81,6 +83,22 @@ this.
 Failures and denials are logged as WARNING. Worker-token API calls and model
 inference requests are not audited; they appear in `access.log`.
 
+## Browser workspace events (`browser.log`)
+
+What crosses between users' PCs and browser (Chromium) workspaces, and who
+was connected, goes to `controller/browser.log` (logger `aifactory.browser`)
+instead of `audit.log`. The lines have the same JSON shape as audit events.
+
+| Action | When |
+|---|---|
+| `workspace.browser.connect`, `workspace.browser.disconnect` | Someone opened or closed a browser workspace's screen. `actor` is the signed-in user (an admin opening another user's workspace is recorded as the admin), `details.owner_id` the workspace owner; disconnect adds `duration_seconds`. |
+| `workspace.browser.file_upload`, `workspace.browser.file_download` | A file sent into or taken out of a browser workspace through its panel: `file`, `bytes`, `status`. A download is recorded when it starts. |
+| `workspace.browser.clipboard_copy` | Text copied in a browser workspace while someone was connected, so it could reach their PC. `chars`, `bytes`, `sha256` (never the text), `copied_at`, `clipboard_mode`; `actor` lists the connected users. Collected from the container every 5 seconds; see [CONTAINERS.md](CONTAINERS.md). |
+| `workspace.browser_paste` | Text sent into a browser workspace through the panel, after the DLP check: `chars`, `sha256`; `denied` when the DLP refused it. |
+
+Forwarding sends them together with the audit events (the same **audit**
+switch), with `cat=browser` and the action as the LEEF event ID.
+
 ## Forwarding
 
 Each process sends directly to the collector, so QRadar sees the real source
@@ -92,7 +110,7 @@ host. Workers need a network path to the collector.
 | Port | Usually 514 for UDP/TCP and 6514 for TLS. |
 | Format | **LEEF 2.0** (default) with an RFC 3164 syslog header, or **RFC 5424** with the JSON line above as the message. |
 | TLS | Verification can be turned off for testing. The optional CA bundle replaces the system trust store. Client certificates are not supported. |
-| Records | Audit events, application records at or above a chosen level (default WARNING), and HTTP access records (off by default, high volume). |
+| Records | Audit and browser workspace events, application records at or above a chosen level (default WARNING), and HTTP access records (off by default, high volume). |
 
 Records wait in an in-memory queue of 10,000 while the collector is down. When
 the queue is full, the oldest record is dropped and counted. The sender retries
@@ -100,9 +118,9 @@ with backoff up to 60 seconds. Local files are written either way, so
 `audit.log` remains the complete record. A single event is cut to 8 KB.
 
 LEEF events use vendor `AIFactory`, product `AI Factory` and the platform
-version. The event ID is the audit action, `http.request` for access records,
+version. The event ID is the audit or browser action, `http.request` for access records,
 or `<logger>.<level>` for application records. Attributes include `devTime`,
-`devTimeFormat`, `cat` (`audit`, `app`, `access`), `sev` (1-10), `usrName`,
+`devTimeFormat`, `cat` (`audit`, `browser`, `app`, `access`), `sev` (1-10), `usrName`,
 `src`, `component`, `requestId` and `msg`. In QRadar, add a log source of type
 **Universal LEEF** for each controller and worker host, or let auto-discovery
 create them.

@@ -118,6 +118,39 @@ def test_leef_values_cannot_inject_attributes():
     assert pairs["cat"] == "audit"
 
 
+def test_browser_events_go_to_their_own_file_and_are_forwarded_as_audit(tmp_path, monkeypatch, restore_logging):
+    import json
+
+    from app import logging_setup
+    from app.audit import audit_event, browser_event
+    from app.config import settings
+
+    (tmp_path / "controller").mkdir()
+    monkeypatch.setattr(settings, "LOG_DIR", str(tmp_path))
+    try:
+        logging_setup.configure_logging("controller")
+        browser_event("workspace.browser.file_upload", actor="jdoe", target="ws1", file="a.pdf")
+        audit_event("auth.login", actor="jdoe")
+        for handler in logging.getLogger().handlers:
+            handler.flush()
+        browser_lines = (tmp_path / "controller" / "browser.log").read_text(encoding="utf-8").splitlines()
+        audit_lines = (tmp_path / "controller" / "audit.log").read_text(encoding="utf-8").splitlines()
+    finally:
+        # Close the file handlers again; later tests log to the console only.
+        monkeypatch.setattr(settings, "LOG_DIR", str(tmp_path / "missing"))
+        logging_setup.configure_logging("controller")
+    assert [json.loads(line)["event"]["action"] for line in browser_lines] == ["workspace.browser.file_upload"]
+    assert [json.loads(line)["event"]["action"] for line in audit_lines] == ["auth.login"]
+
+    # QRadar: sent with the audit switch, the action as the LEEF event ID.
+    assert ForwardingConfig(audit=True).accepts("browser", logging.INFO)
+    assert not ForwardingConfig(audit=False).accepts("browser", logging.INFO)
+    record = logging.LogRecord("aifactory.browser", logging.INFO, __file__, 0, "m", None, None)
+    record.event = {"action": "workspace.browser.clipboard_copy", "actor": "jdoe", "outcome": "success"}
+    line = SyslogFormatter(ForwardingConfig(), component="controller", hostname="h", version="1").format(record).decode()
+    assert "|workspace.browser.clipboard_copy|" in line and "cat=browser" in line
+
+
 def test_prune_applies_retention_then_size_cap_keeping_audit_last(tmp_path):
     def make(name, megabytes, age_hours):
         path = tmp_path / name

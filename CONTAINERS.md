@@ -170,10 +170,28 @@ image regularly** to pick up browser fixes.
   overwrite (a second `report.pdf` becomes `report (1).pdf`), are capped by
   the proxy's `PROXY_MAX_REQUEST_BYTES` (512 MB) and need a same-origin request
   with the `X-AIFactory-Files` header. Every transfer is logged to the
-  workspace log. `AIFACTORY_BROWSER_FILES` in the template's `env_vars` sets the
+  workspace log and recorded in the controller's `browser.log` with the user who
+  made it (see **Audit** below). `AIFACTORY_BROWSER_FILES` in the template's `env_vars` sets the
   direction: `both` (default), `in` (upload only), `out` (download only) or
   `none`. Note that with uploads on, content can still enter the workspace as a
   file even though pasting in is blocked; use `out` to close that too.
+- **Audit**: the controller's `browser.log` (and QRadar, if forwarding is on)
+  records who opened the browser (`workspace.browser.connect` /
+  `disconnect`, with source IP and duration), every file upload and download
+  (`workspace.browser.file_upload` / `file_download`, with name and size),
+  panel pastes (`workspace.browser_paste`) and text copied out through the
+  clipboard (`workspace.browser.clipboard_copy`). Copies travel inside the VNC
+  stream, so `server.py` polls the X clipboard once a second while someone is
+  connected and keeps each new text's length and SHA-256 (never the text);
+  the controller collects them every 5 seconds from
+  `GET /_aifactory/events` (workspace token required) and records them with
+  the connected user(s). Polling misses a copy that is replaced within the
+  same second. With the clipboard `both` or `in`, a change can also be text
+  pasted in from the user's PC; the event's `clipboard_mode` says which mode
+  was active. If the controller restarts while someone is connected, copies
+  it had not collected yet are recorded at the next connection, under that
+  viewer's name. Workspaces created on an older browser image report no
+  clipboard events: rebuild the image and recreate them.
 - **Sandbox**: Chromium runs with `--no-sandbox`, because rootless Podman's
   default seccomp profile does not allow its sandbox namespaces. The container
   (non-root, no `sudo`, one per user) is the isolation boundary.

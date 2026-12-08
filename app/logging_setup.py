@@ -5,6 +5,8 @@ Each process writes JSON lines to ``LOG_DIR/<component>/``:
 - ``app.log``: application and library records
 - ``audit.log``: security-relevant actions (``aifactory.audit``)
 - ``access.log``: one line per HTTP request (``aifactory.access``, controller)
+- ``browser.log``: who connected to browser workspaces and which files and
+  clipboard text crossed (``aifactory.browser``, controller)
 
 Files rotate at local midnight or when one file reaches a tenth of the
 size cap. Rotated files are gzipped and deleted after the retention period,
@@ -38,6 +40,7 @@ from app.config import settings
 from app.log_forwarding import (
     ACCESS_LOGGER,
     AUDIT_LOGGER,
+    BROWSER_LOGGER,
     LEVELS,
     ForwardingConfig,
     ForwardingHandler,
@@ -160,7 +163,7 @@ def prune(directory: Path, policy: RetentionPolicy, *, now: float | None = None)
                     entry.unlink(missing_ok=True)
                     removed.append(entry.name)
                 else:
-                    rotated.append((entry.name.startswith("audit."), stat.st_mtime, stat.st_size, entry))
+                    rotated.append((entry.name.startswith(("audit.", "browser.")), stat.st_mtime, stat.st_size, entry))
             elif entry.name.endswith(".log"):
                 active_bytes += stat.st_size
         total = active_bytes + sum(item[2] for item in rotated)
@@ -254,6 +257,7 @@ def _apply_levels(level: str) -> None:
     # Audit and access records are kept whatever the application level is.
     logging.getLogger(AUDIT_LOGGER).setLevel(logging.INFO)
     logging.getLogger(ACCESS_LOGGER).setLevel(logging.INFO)
+    logging.getLogger(BROWSER_LOGGER).setLevel(logging.INFO)
     # Libraries (httpx, sqlalchemy, websockets) stay quiet unless debugging.
     logging.getLogger().setLevel(logging.INFO if level == "DEBUG" else logging.WARNING)
 
@@ -302,6 +306,7 @@ def configure_logging(component: str) -> None:
         files = [("app.log", ("app",)), ("audit.log", ("audit",))]
         if component == "controller":
             files.append(("access.log", ("access",)))
+            files.append(("browser.log", ("browser",)))
         for filename, categories in files:
             handler = RetainingFileHandler(state.log_dir / filename, state.policy)
             handler.setFormatter(formatter)
