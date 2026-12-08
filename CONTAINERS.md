@@ -190,7 +190,7 @@ image regularly** to pick up browser fixes.
   pasted in from the user's PC; the event's `clipboard_mode` says which mode
   was active. If the controller restarts while someone is connected, copies
   it had not collected yet are recorded at the next connection, under that
-  viewer's name. Workspaces created on an older browser image report no
+  viewer's name. Workspaces created before 3.58.0 report no
   clipboard events: rebuild the image and recreate them.
 - **Sandbox**: Chromium runs with `--no-sandbox`, because rootless Podman's
   default seccomp profile does not allow its sandbox namespaces. The container
