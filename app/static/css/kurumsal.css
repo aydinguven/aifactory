@@ -3565,3 +3565,17 @@ body.has-sidebar .admin-section-content {
 .template-access-cell { min-width: 15rem; }
 .template-access-cell .form-label { margin: 0.35rem 0 0.2rem; font-size: 0.75rem; }
 .template-access-cell .form-label:first-child { margin-top: 0; }
+
+/* Promotional film (/tanitim). */
+.promo-film { display: flex; flex-direction: column; gap: 1rem; max-width: 1200px; }
+.promo-video {
+  aspect-ratio: 16 / 9;
+  background: #000;
+  border: 1px solid var(--border-color);
+  border-radius: 12px;
+  box-shadow: 0 1px 3px rgba(27, 37, 53, 0.06);
+  display: block;
+  width: 100%;
+}
+.promo-actions { align-items: center; display: flex; flex-wrap: wrap; gap: 0.5rem 0.75rem; }
+.promo-note { color: var(--text-muted); font-size: 0.8125rem; }

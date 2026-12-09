@@ -434,6 +434,19 @@ async def model_detail_page(
     )
 
 
+@view_router.get("/tanitim", response_class=HTMLResponse)
+async def promo_page(
+    request: Request,
+    current_user: Annotated[User | None, Depends(get_current_user_optional)],
+):
+    """Serve the promotional film. Open to everyone, signed in or not."""
+    return templates.TemplateResponse(
+        request=request,
+        name="tanitim.html",
+        context={"app_name": settings.APP_NAME, "user": current_user},
+    )
+
+
 @view_router.get("/deployments", response_class=HTMLResponse)
 async def mlflow_deployments_page(
     request: Request,

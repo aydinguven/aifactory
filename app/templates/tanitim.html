@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+
+{% block title %}Tanıtım Filmi - {{ app_name }}{% endblock %}
+
+{% block content %}
+<div class="page-heading">
+  <div>
+    <span class="page-kicker">Tanıtım</span>
+    <h1>TCMB AI Factory</h1>
+    <p>Yapay Zeka Geliştirme Platformu'nun tanıtım filmi.</p>
+  </div>
+</div>
+
+<section class="promo-film" aria-label="Tanıtım filmi">
+  <video class="promo-video" controls playsinline preload="metadata"
+         poster="/static/img/tanitim-poster.jpg?v={{ static_version }}">
+    <source src="/static/video/tcmb-ai-factory-tanitim.mp4?v={{ static_version }}" type="video/mp4">
+    Tarayıcınız video oynatmayı desteklemiyor.
+    <a href="/static/video/tcmb-ai-factory-tanitim.mp4?v={{ static_version }}">Filmi indirin</a>.
+  </video>
+  <div class="promo-actions">
+    {% if user %}
+    <a href="/" class="btn btn-primary">Çalışma Alanlarına Git</a>
+    {% else %}
+    <a href="/login" class="btn btn-primary">Giriş Yap</a>
+    {% endif %}
+    <a href="/static/video/tcmb-ai-factory-tanitim.mp4?v={{ static_version }}" class="btn btn-secondary"
+       download="tcmb-ai-factory-tanitim.mp4">MP4 olarak indir</a>
+    <span class="promo-note">53 saniye · sessiz</span>
+  </div>
+</section>
+{% endblock %}

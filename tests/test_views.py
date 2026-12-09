@@ -102,3 +102,24 @@ async def test_view_routes_render_html(client: AsyncClient):
     assert f'data-detail-metrics-ws-id="{ws_id}"' in detail_resp.text
     assert 'class="workspace-metrics-grid"' in detail_resp.text
     assert 'class="workspace-tabs-nav"' in detail_resp.text
+
+
+@pytest.mark.asyncio
+async def test_promo_page_is_public_and_serves_the_film(client: AsyncClient):
+    guest = await client.get("/tanitim", follow_redirects=False)
+    assert guest.status_code == 200
+    assert "Tanıtım Filmi" in guest.text
+    assert '<video class="promo-video"' in guest.text
+    assert "/static/video/tcmb-ai-factory-tanitim.mp4?v=" in guest.text
+    assert "/static/img/tanitim-poster.jpg?v=" in guest.text
+    assert 'href="/login" class="btn btn-primary"' in guest.text
+
+    headers = await get_authenticated_headers(client, "promo_view_user")
+    signed_in = await client.get("/tanitim", headers=headers)
+    assert signed_in.status_code == 200
+    assert 'href="/" class="btn btn-primary">Çalışma Alanlarına Git' in signed_in.text
+
+    video = await client.get("/static/video/tcmb-ai-factory-tanitim.mp4", headers={"Range": "bytes=0-1023"})
+    assert video.status_code == 206
+    assert video.headers["content-type"] == "video/mp4"
+    assert len(video.content) == 1024
