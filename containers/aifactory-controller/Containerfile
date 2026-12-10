@@ -12,7 +12,16 @@ LABEL org.opencontainers.image.title="AI Factory Controller" \
 USER 0
 WORKDIR /opt/aifactory
 
-RUN microdnf install -y skopeo && microdnf clean all
+# The base image is pinned, so apply the current UBI errata (security
+# fixes for OpenSSL, glibc, Python and the rest) at build time.
+RUN microdnf upgrade -y \
+    && microdnf install -y skopeo \
+    && microdnf clean all
+
+# The pip, setuptools and wheel shipped in the base image's virtualenv lag
+# behind their CVE fixes; upgrade them before installing anything else.
+RUN python -m pip install --no-cache-dir --disable-pip-version-check --upgrade \
+        "pip>=26.2.0" "setuptools>=84.1.0" "wheel>=0.46.2"
 
 COPY requirements.txt /opt/aifactory/requirements.txt
 RUN python -m pip install --no-cache-dir --disable-pip-version-check \

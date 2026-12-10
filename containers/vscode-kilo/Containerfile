@@ -7,7 +7,8 @@
 # No keys or internal host names are baked in. AI Factory writes
 # ~/.config/kilo/kilo.jsonc with the owner's AI Factory key and the Admin
 # catalog, skills and indexing settings every time the container starts.
-ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.13.1
+# 0.13.4 or newer: older uv trusts a compromised emSign root (CVE-2026-119327).
+ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.13.13@sha256:b22461f453ec935bce4a4c3f81f6a0b108868936a28d19ba268187a561bb27af
 FROM ${UV_IMAGE} AS uv
 
 # Keep the VS Code runtime reproducible; extension compatibility is sensitive
@@ -27,7 +28,12 @@ USER root
 
 # Python and Node.js toolchains, plus ripgrep for the agent's code search
 # (otherwise it tries to download one at runtime, which fails offline).
-RUN apt-get update && apt-get install -y --no-install-recommends \
+# The code-server base is pinned by digest, so the upgrade applies the Debian
+# security updates published since it was built (code-server itself is not
+# an apt package and stays at the pinned version).
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     build-essential \
     ca-certificates \
     curl \

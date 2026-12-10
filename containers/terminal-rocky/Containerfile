@@ -14,7 +14,10 @@ USER root
 # A deliberately self-sufficient toolchain: workspaces have no sudo, so
 # anything a user cannot install under $HOME has to be present up front.
 # curl is omitted because the base image already provides curl-minimal.
-RUN dnf -y install --setopt=install_weak_deps=False --nodocs \
+# The base image is pinned by digest, so the upgrade applies the Rocky
+# security errata published since it was built.
+RUN dnf -y upgrade --refresh --setopt=install_weak_deps=False --nodocs \
+    && dnf -y install --setopt=install_weak_deps=False --nodocs \
         bash-completion \
         ca-certificates \
         diffutils \

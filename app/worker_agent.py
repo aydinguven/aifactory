@@ -12,6 +12,7 @@ import os
 import shutil
 import socket
 import ssl
+import stat as stat_module
 import tempfile
 import hashlib
 import time
@@ -41,7 +42,7 @@ from app.model_container_registry import (
 from app.release_catalog import semantic_version
 from app.jupyter_ai import normalize_ca_bundle
 from app.schemas.jupyter_ai_settings import JupyterAiModel
-from app import logging_setup
+from app import logging_setup, workspace_fs
 from app.audit import audit_event
 from app.logging_settings import runtime_config
 from app.schemas.logging_settings import WorkerLoggingSettings
@@ -1120,33 +1121,37 @@ class WorkerAgent:
             if not target.is_dir():
                 raise FileNotFoundError("Dizin bulunamadı.")
             items = []
-            for entry in sorted(target.iterdir(), key=lambda item: (not item.is_dir(), item.name.lower())):
-                stat = entry.stat()
+            for entry in target.iterdir():
+                # A symlink to a host path must not reveal that file's metadata.
+                follow = not entry.is_symlink() or workspace_fs.is_inside(root, entry)
+                try:
+                    info = entry.stat(follow_symlinks=follow)
+                except OSError:
+                    info = entry.lstat()
+                is_dir = follow and stat_module.S_ISDIR(info.st_mode)
                 items.append(
                     {
                         "name": entry.name,
                         "path": entry.relative_to(root).as_posix(),
-                        "is_dir": entry.is_dir(),
-                        "size_bytes": stat.st_size if entry.is_file() else 0,
-                        "modified_timestamp": stat.st_mtime,
+                        "is_dir": is_dir,
+                        "size_bytes": info.st_size if follow and stat_module.S_ISREG(info.st_mode) else 0,
+                        "modified_timestamp": info.st_mtime,
                     }
                 )
+            items.sort(key=lambda item: (not item["is_dir"], item["name"].lower()))
             current = target.relative_to(root).as_posix()
             return {"current_path": "" if current == "." else current, "items": items}
         if action in {"files.upload", "files.download"}:
             raise ValueError("File transfers require the chunked protocol; update controller and worker together.")
+        # The workspace owner can swap a path component for a symlink after
+        # _safe_workspace_path checked it, so these go through descriptors.
         if action == "files.mkdir":
-            target.mkdir(parents=True, exist_ok=True)
+            workspace_fs.make_dirs(root, target)
             return {"name": target.name}
         if action == "files.delete":
             if target == root:
                 raise PermissionError("Workspace kök dizini silinemez.")
-            if target.is_dir():
-                shutil.rmtree(target)
-            elif target.exists():
-                target.unlink()
-            else:
-                raise FileNotFoundError("Dosya veya dizin bulunamadı.")
+            workspace_fs.remove(root, target)
             return {"name": target.name}
         raise ValueError(f"Desteklenmeyen dosya komutu: {action}")
 

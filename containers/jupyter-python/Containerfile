@@ -1,10 +1,17 @@
 # Jupyter Notebook / Lab (Python Environment)
-FROM docker.io/jupyter/minimal-notebook:latest
+# Jupyter Docker Stacks moved to quay.io in October 2023; the docker.io
+# images are no longer rebuilt and carry years of unpatched OS and Python
+# CVEs. Pinned by digest (multi-arch index of the dated tag) so a rebuild is
+# reproducible; bump the date and digest to pick up newer base fixes.
+FROM quay.io/jupyter/minimal-notebook:2026-12-07@sha256:ca905655dd8e73b6ee374008517e8edbaefd1f29f98432592103715b7c902155
 
 USER root
 
-# Install essential system build tools
-RUN apt-get update && apt-get install -y --no-install-recommends \
+# Install essential system build tools, after applying the Ubuntu security
+# updates published since the base image was built.
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     git \
     curl \
     wget \

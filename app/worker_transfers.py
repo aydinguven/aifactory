@@ -1,12 +1,11 @@
 """Worker-side temporary transfer handles, with bounded size and lifetime."""
 import base64
 import os
-import shutil
 import tempfile
 import threading
 import time
-from pathlib import Path
 
+from app import workspace_fs
 from app.agents.transfers import CHUNK_BYTES
 from app.config import settings
 
@@ -38,12 +37,16 @@ class WorkerTransfers:
                 if key in self.items or len(self.items) >= settings.WORKER_MAX_TRANSFERS:
                     raise RuntimeError("Transfer already exists or worker transfer limit reached")
                 purpose = payload.get("purpose")
-                target = None
+                target = root = None
                 if purpose != "http":
-                    target = self.safe_path(str(payload["container_name"]), str(payload.get("path") or ""))
+                    container_name = str(payload["container_name"])
+                    target = self.safe_path(container_name, str(payload.get("path") or ""))
+                    root = self.safe_path(container_name, "")
                 limit = settings.PROXY_MAX_REQUEST_BYTES if purpose == "http" else settings.FILE_TRANSFER_MAX_BYTES
                 if purpose == "download":
-                    handle = target.open("rb")
+                    # Opened through a verified descriptor: the user can swap a
+                    # path component for a symlink after safe_path checked it.
+                    handle = workspace_fs.open_file_for_read(root, target)
                     size = os.fstat(handle.fileno()).st_size
                     if size > limit:
                         handle.close()
@@ -55,7 +58,7 @@ class WorkerTransfers:
                     size = 0
                 else:
                     raise ValueError("Unknown transfer purpose")
-                self.items[key] = {"handle": handle, "target": target, "purpose": purpose,
+                self.items[key] = {"handle": handle, "target": target, "root": root, "purpose": purpose,
                                    "size": size, "limit": limit, "finished": False,
                                    "touched": time.monotonic()}
                 return {"size": size, "name": target.name if target else ""}
@@ -88,18 +91,9 @@ class WorkerTransfers:
                 if item["purpose"] == "download":
                     raise ValueError("Cannot finish a download")
                 if not item["finished"] and item["purpose"] == "upload":
-                    target = item["target"]
-                    # Atomic replacement never follows a pre-existing leaf symlink.
-                    descriptor, temporary = tempfile.mkstemp(prefix=".aifactory-upload-", dir=target.parent)
-                    try:
-                        with os.fdopen(descriptor, "wb") as output:
-                            handle.seek(0)
-                            shutil.copyfileobj(handle, output, CHUNK_BYTES)
-                            output.flush()
-                            os.fsync(output.fileno())
-                        os.replace(temporary, target)
-                    finally:
-                        Path(temporary).unlink(missing_ok=True)
+                    # Atomic replacement inside the verified parent directory;
+                    # it never follows a symlink, at the leaf or above it.
+                    workspace_fs.replace_file(item["root"], item["target"], handle, CHUNK_BYTES)
                 item["finished"] = True
                 return {"size": item["size"], "name": item["target"].name if item["target"] else ""}
             raise ValueError("Unknown transfer command")
