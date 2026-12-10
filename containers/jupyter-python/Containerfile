@@ -48,6 +48,7 @@ COPY rename_claude_persona.py /tmp/rename_claude_persona.py
 COPY tcmb_emblem.svg /tmp/tcmb_emblem.svg
 RUN python /tmp/rename_claude_persona.py /tmp/tcmb_emblem.svg
 
+COPY --chown=${NB_UID}:${NB_GID} npm-tar-compat /tmp/npm-tar-compat
 # Pin the agent and adapter so connected and air-gapped image builds use the
 # same known pair. Claude Code remains available in the terminal, but the ACP
 # adapter uses its bundled compatible runtime unless an operator explicitly
@@ -57,15 +58,15 @@ RUN python /tmp/rename_claude_persona.py /tmp/tcmb_emblem.svg
 # sigstore, pacote, brace-expansion, ip-address, picomatch, ...) carry fixed
 # CVEs; npm 11 ships the fixed versions and supports Node 22.9 and newer.
 # Every npm release (12.x too) still bundles tar 7.5.22, glob 13.0.6 and
-# minimatch 10.2.5, so npm's copies are replaced: tar 7.5.24 (same major,
-# CVE-2026-140242), glob 14.0.6 (CVE-2026-144291, CVE-2026-137196) and
+# minimatch 10.2.5, which have advisories fixed only in new majors, so npm's
+# copies are replaced: glob 14.0.6 (CVE-2026-144291, CVE-2026-137196) and
 # minimatch 11.0.12 (CVE-2026-140006, CVE-2026-118764, CVE-2026-141514), with
-# their new dependencies nested under them. The removed glob/minimatch APIs
-# are unused by npm, and the build checks npm pack's file selection. All
-# tarballs are fetched before any is unpacked: npm cannot start once
-# minimatch 11 is in place without its dependency. tar 8.x, which fixes
-# the remaining node-tar advisories, is a Web Streams rewrite whose x()
-# returns a Promise; npm's pacote cannot use it.
+# their new dependencies nested under them (npm does not use the APIs they
+# removed), and tar by npm-tar-compat: the tar 7 calls npm makes, run by tar
+# 8.1.7 (22 node-tar advisories fixed only in 8.x), which has a new API. All
+# tarballs are fetched before any is unpacked, because npm cannot start while
+# a swap is half done. The build then packs, lists and installs a package to
+# check npm end to end.
 RUN npm install --global npm@11.21.3 \
     && npm install --global \
     @anthropic-ai/claude-code@2.1.251 \
@@ -73,7 +74,7 @@ RUN npm install --global npm@11.21.3 \
     && npm_modules="$(npm root --global)/npm/node_modules" \
     && npm_tmp="$(mktemp -d)" \
     && for entry in \
-        tar=tar@7.5.24 \
+        tar/node_modules/tar=tar@8.1.7 \
         glob=glob@14.0.6 \
         glob/node_modules/path-scurry=path-scurry@3.0.3 \
         minimatch=minimatch@11.0.12 \
@@ -83,6 +84,9 @@ RUN npm install --global npm@11.21.3 \
         && echo "${entry%%=*} ${tgz} ${entry##*@}" >> "${npm_tmp}/swaps" \
         || exit 1; \
     done \
+    && rm -rf "${npm_modules:?}/tar" \
+    && cp -R /tmp/npm-tar-compat "${npm_modules}/tar" \
+    && rm -rf /tmp/npm-tar-compat \
     && while read -r path tgz version; do \
         dest="${npm_modules}/${path}"; \
         rm -rf "${dest:?}" \
@@ -99,6 +103,12 @@ RUN npm install --global npm@11.21.3 \
     && touch "${npm_check}/lib/a.js" "${npm_check}/lib/b.txt" \
     && (cd "${npm_check}" && npm pack --dry-run --json) \
         | node -e 'let s = ""; process.stdin.on("data", d => s += d).on("end", () => { const f = JSON.parse(s)[0].files.map(e => e.path).sort().join(","); if (f !== "lib/a.js,package.json") { console.error("npm pack check: " + f); process.exit(1) } })' \
+    && (cd "${npm_check}" && npm pack --silent >/dev/null) \
+    && mkdir "${npm_check}/install" \
+    && printf '%s' '{"name":"install-check","version":"1.0.0"}' > "${npm_check}/install/package.json" \
+    && (cd "${npm_check}/install" && npm install --offline --no-audit --no-fund ../pack-check-1.0.0.tgz) \
+    && test -f "${npm_check}/install/node_modules/pack-check/lib/a.js" \
+    && test ! -e "${npm_check}/install/node_modules/pack-check/lib/b.txt" \
     && rm -rf "${npm_check}" \
     && npm cache clean --force
 

@@ -336,3 +336,27 @@ def test_runtime_images_share_one_pinned_ubi_python_base():
         references.update(found)
     assert len(references) == 1, references
     assert not references.pop().endswith(":latest")
+
+
+def test_images_with_npm_run_it_on_tar_8_through_one_compat_layer():
+    # npm still depends on tar 7; the images swap in npm-tar-compat, which
+    # runs npm's tar calls on tar 8. Each image's build context holds its own
+    # copy, and the copies must stay the same.
+    images = ("vscode-kilo", "vscode-cuda", "jupyter-python")
+    copies = {
+        image: {
+            name: (ROOT / "containers" / image / "npm-tar-compat" / name).read_bytes()
+            for name in ("index.js", "package.json")
+        }
+        for image in images
+    }
+    assert len({tuple(sorted(files.items())) for files in copies.values()}) == 1
+    assert json.loads(copies["vscode-kilo"]["package.json"])["name"] != "tar"
+
+    for image in images:
+        containerfile = (ROOT / "containers" / image / "Containerfile").read_text(encoding="utf-8")
+        assert "npm-tar-compat /tmp/npm-tar-compat" in containerfile
+        assert 'cp -R /tmp/npm-tar-compat "${npm_modules}/tar"' in containerfile
+        assert "tar/node_modules/tar=tar@8.1.7" in containerfile
+        assert "tar@7." not in containerfile
+        assert "npm install --offline --no-audit --no-fund ../pack-check-1.0.0.tgz" in containerfile

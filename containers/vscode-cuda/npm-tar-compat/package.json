@@ -1,0 +1,7 @@
+{
+  "name": "npm-tar-compat",
+  "version": "1.0.0",
+  "private": true,
+  "description": "The node-tar 7 API that npm uses, on node-tar 8. See index.js.",
+  "main": "index.js"
+}
