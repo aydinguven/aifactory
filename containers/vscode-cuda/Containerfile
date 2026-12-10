@@ -49,9 +49,16 @@ USER root
 # (otherwise it tries to download one at runtime, which fails offline).
 # NodeSource's Node.js 22 bundles npm 10.9.x, whose vendored modules carry
 # fixed CVEs (cross-spawn, sigstore, pacote, brace-expansion, ...); npm 11
-# ships the fixed versions. Every npm release still bundles tar 7.5.22 and
-# glob 13.0.6; tar 7.5.24 and glob 13.0.7 (same major, same dependencies)
-# fix CVE-2026-140242 and CVE-2026-118773, so they replace npm's copies.
+# ships the fixed versions. Every npm release (12.x too) still bundles tar
+# 7.5.22, glob 13.0.6 and minimatch 10.2.5, so npm's copies are replaced:
+# tar 7.5.24 (same major, CVE-2026-140242), glob 14.0.6 (CVE-2026-144291,
+# CVE-2026-137196) and minimatch 11.0.12 (CVE-2026-140006, CVE-2026-118764,
+# CVE-2026-141514), with their new dependencies nested under them. The
+# removed glob/minimatch APIs are unused by npm, and the build checks npm
+# pack's file selection. All tarballs are fetched before any is unpacked:
+# npm cannot start once minimatch 11 is in place without its dependency.
+# tar 8.x, which fixes the remaining node-tar advisories, is a Web Streams
+# rewrite whose x() returns a Promise; npm's pacote cannot use it.
 # The code-server base is pinned by digest, so the upgrade applies the Debian
 # security updates published since it was built (code-server itself is not
 # an apt package and stays at the pinned version).
@@ -77,17 +84,34 @@ RUN apt-get update \
     && npm install --global npm@11.21.3 \
     && npm_modules="$(npm root --global)/npm/node_modules" \
     && npm_tmp="$(mktemp -d)" \
-    && for spec in tar@7.5.24 glob@13.0.7; do \
-        name="${spec%@*}"; version="${spec#*@}"; \
-        (cd "${npm_tmp}" && npm pack --silent "${spec}" >/dev/null) \
-        && rm -rf "${npm_modules:?}/${name}" \
-        && mkdir "${npm_modules}/${name}" \
-        && tar -xzf "${npm_tmp}/${name}-${version}.tgz" -C "${npm_modules}/${name}" \
-            --strip-components=1 --no-same-owner \
+    && for entry in \
+        tar=tar@7.5.24 \
+        glob=glob@14.0.6 \
+        glob/node_modules/path-scurry=path-scurry@3.0.3 \
+        minimatch=minimatch@11.0.12 \
+        minimatch/node_modules/@isaacs/nonrecursive-glob-match=@isaacs/nonrecursive-glob-match@1.1.0; do \
+        tgz="$(cd "${npm_tmp}" && npm pack --silent "${entry#*=}")" \
+        && test -n "${tgz}" \
+        && echo "${entry%%=*} ${tgz} ${entry##*@}" >> "${npm_tmp}/swaps" \
         || exit 1; \
     done \
+    && while read -r path tgz version; do \
+        dest="${npm_modules}/${path}"; \
+        rm -rf "${dest:?}" \
+        && mkdir -p "${dest}" \
+        && tar -xzf "${npm_tmp}/${tgz}" -C "${dest}" --strip-components=1 --no-same-owner \
+        && test "$(node -p "require('${dest}/package.json').version")" = "${version}" \
+        || exit 1; \
+    done < "${npm_tmp}/swaps" \
     && rm -rf "${npm_tmp}" \
     && npm --version \
+    && npm_check="$(mktemp -d)" \
+    && printf '%s' '{"name":"pack-check","version":"1.0.0","files":["lib/*.js"]}' > "${npm_check}/package.json" \
+    && mkdir "${npm_check}/lib" \
+    && touch "${npm_check}/lib/a.js" "${npm_check}/lib/b.txt" \
+    && (cd "${npm_check}" && npm pack --dry-run --json) \
+        | node -e 'let s = ""; process.stdin.on("data", d => s += d).on("end", () => { const f = JSON.parse(s)[0].files.map(e => e.path).sort().join(","); if (f !== "lib/a.js,package.json") { console.error("npm pack check: " + f); process.exit(1) } })' \
+    && rm -rf "${npm_check}" \
     && npm cache clean --force \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
@@ -148,13 +172,18 @@ RUN chown root:root /usr/local/bin/fixuid \
 
 # code-server 4.150.0 bundles VS Code's undici 7.29.1, ws 8.21.0 and tar
 # 7.5.22, which have fixed CVEs in later releases of the same major version
-# with the same dependencies. Swap them in place (npm checks the registry
-# integrity hashes) until a code-server release ships them; drop an entry
-# once the bundled version is at least the one listed here.
+# with the same dependencies, and KaTeX 0.16.47 (CVE-2026-103923, fixed in
+# 0.18.2). The workbench loads KaTeX's UMD dist/katex.min.js and katex.min.css
+# from this package for math in chat; 0.18 keeps that API and the inline
+# styles VS Code's sanitizer allows, and renames CSS classes in step with its
+# own stylesheet. Swap them in place (npm checks the registry integrity
+# hashes) until a code-server release ships them; drop an entry once the
+# bundled version is at least the one listed here. tar 8.x is a Web Streams
+# rewrite with a different API, so tar stays on 7.x.
 RUN set -eu; \
     modules=/usr/lib/code-server/lib/vscode/node_modules; \
     tmp="$(mktemp -d)"; \
-    for spec in undici@7.30.1 ws@8.23.0 tar@7.5.24; do \
+    for spec in undici@7.30.1 ws@8.23.0 tar@7.5.24 katex@0.18.2; do \
         name="${spec%@*}"; version="${spec#*@}"; \
         test -f "${modules}/${name}/package.json"; \
         (cd "${tmp}" && npm pack --silent "${spec}" >/dev/null); \
@@ -165,7 +194,7 @@ RUN set -eu; \
         test "$(node -p "require('${modules}/${name}/package.json').version")" = "${version}"; \
     done; \
     rm -rf "${tmp}" /root/.npm; \
-    node -e 'for (const m of ["undici", "ws", "tar"]) require(process.argv[1] + "/" + m)' "${modules}"
+    node -e 'for (const m of ["undici", "ws", "tar"]) require(process.argv[1] + "/" + m); if (!require(process.argv[1] + "/katex").renderToString("x^2").includes("katex-mathml")) process.exit(1)' "${modules}"
 
 # LanceDB native runtime for codebase indexing, pinned by its lockfile. Kilo
 # Code loads it from KILO_LANCEDB_PATH instead of bundling it.
