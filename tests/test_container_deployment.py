@@ -399,3 +399,37 @@ def test_images_with_uv_build_it_with_the_reqsign_patch():
         assert "patch -p1 < /tmp/reqsign-0.21.patch" in containerfile
         assert "cargo auditable build --release --locked --bin uv --bin uvx" in containerfile
         assert "COPY --from=uv /uv /uvx " in containerfile
+
+
+def test_browser_image_rebuilds_libxml2_with_the_cve_2026_6653_fix():
+    # Debian leaves CVE-2026-6653 unfixed in trixie (no-dsa), so the browser
+    # image installs Debian's libxml2 rebuilt with Ubuntu's backport. The build
+    # proves the reproducer fails before the patch and passes after it, and
+    # stops once Debian's own package carries the fix.
+    context = ROOT / "containers" / "browser-chromium"
+    containerfile = (context / "Containerfile").read_text(encoding="utf-8")
+    patch = (context / "libxml2" / "CVE-2026-6653.patch").read_text(encoding="utf-8")
+    assert "Origin: vendor, Ubuntu libxml2 2.9.14+dfsg-1.3ubuntu3.8" in patch
+    assert "+++ libxml2-2.9.14+dfsg/parser.c" in patch
+    assert (context / "libxml2" / "cve-2026-6653-poc.xml").stat().st_size > 0
+    check = (context / "libxml2" / "check-poc.c").read_text(encoding="utf-8")
+    assert "XML_PARSE_RECOVER" in check
+
+    assert "FROM ${BASE_IMAGE} AS libxml2" in containerfile
+    assert "grep -q CVE-2026-6653 debian/changelog" in containerfile
+    assert "grep -q 'heap-use-after-free' before.log" in containerfile
+    assert "echo CVE-2026-6653.patch >> debian/patches/series" in containerfile
+    assert "--source-option=--no-unapply-patches" in containerfile
+    assert "patch -p1 -R --dry-run -s -f < debian/patches/CVE-2026-6653.patch" in containerfile
+    assert "./builddir/main/testapi" in containerfile
+    assert "./builddir/main/testrecurse" in containerfile
+    # The rebuilt package must be the installed Debian release plus the fix.
+    assert "COPY --from=libxml2 /out /tmp/libxml2-fix" in containerfile
+    assert 'expected="$(dpkg-query -W -f=\'${Version}\' libxml2)+aifactory1"' in containerfile
+    assert "apt-mark hold libxml2" in containerfile
+
+    vex = json.loads((context / "libxml2" / "CVE-2026-6653.openvex.json").read_text(encoding="utf-8"))
+    (statement,) = vex["statements"]
+    assert statement["vulnerability"]["name"] == "CVE-2026-6653"
+    assert statement["status"] == "fixed"
+    assert all("%2Baifactory1?arch=" in product["@id"] for product in statement["products"])

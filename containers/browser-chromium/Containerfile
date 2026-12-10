@@ -10,6 +10,73 @@
 # Debian rather than Rocky: Rocky Linux 10 ships neither an X server nor a VNC
 # server. This is the same family the code-server images are built on.
 ARG BASE_IMAGE=docker.io/library/debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2
+
+# libxml2 with the fix for CVE-2026-6653, a heap-use-after-free in
+# xmlParseInternalSubset. Debian marks it no-dsa for trixie, so no fixed
+# package is coming; openbox, shared-mime-info and librsvg load the library.
+# Debian's current source package is rebuilt with Ubuntu's backport of the
+# upstream fix. The build fails once Debian ships the fix itself, so this stage
+# is removed rather than left to shadow a newer package.
+# An AddressSanitizer build of the source must report the use-after-free on
+# the reproducer from the Ubuntu bug before the patch and parse it cleanly
+# after; the packaged build must pass libxml2's API and recursion tests.
+FROM ${BASE_IMAGE} AS libxml2
+USER root
+COPY libxml2 /tmp/libxml2-fix
+RUN sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/debian.sources \
+    && apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        ca-certificates dpkg-dev gcc \
+    && DEB_BUILD_PROFILES=nopython DEBIAN_FRONTEND=noninteractive \
+        apt-get build-dep -y --no-install-recommends --arch-only libxml2 \
+    && mkdir /build \
+    && cd /build \
+    && apt-get source libxml2 \
+    && mv libxml2-*/ src \
+    && cd src \
+    && version="$(dpkg-parsechangelog -S Version)" \
+    && if grep -q CVE-2026-6653 debian/changelog; then \
+        echo "libxml2 $version already fixes CVE-2026-6653: drop this stage" >&2; \
+        exit 1; \
+    fi \
+    && cp -a /build/src /build/asan \
+    && cd /build/asan \
+    && autoreconf -fi \
+    && ./configure --quiet --without-python --disable-static \
+        CFLAGS='-g -O1 -fsanitize=address -fno-omit-frame-pointer' \
+        LDFLAGS=-fsanitize=address \
+    && make -j"$(nproc)" -s libxml2.la \
+    && gcc -g -fsanitize=address -Iinclude /tmp/libxml2-fix/check-poc.c \
+        .libs/libxml2.so -Wl,-rpath,"$PWD/.libs" -o check-poc \
+    && export ASAN_OPTIONS=detect_leaks=0 \
+    && if ./check-poc /tmp/libxml2-fix/cve-2026-6653-poc.xml 2> before.log; then \
+        echo "the reproducer no longer fails on libxml2 $version" >&2; \
+        exit 1; \
+    fi \
+    && grep -q 'heap-use-after-free' before.log \
+    && patch -p1 < /tmp/libxml2-fix/CVE-2026-6653.patch \
+    && make -j"$(nproc)" -s libxml2.la \
+    && ./check-poc /tmp/libxml2-fix/cve-2026-6653-poc.xml \
+    && cd /build/src \
+    && cp /tmp/libxml2-fix/CVE-2026-6653.patch debian/patches/ \
+    && echo CVE-2026-6653.patch >> debian/patches/series \
+    && dpkg-source --before-build . \
+    && { printf '%s\n' \
+        "libxml2 (${version}+aifactory1) trixie-security; urgency=high" '' \
+        '  * Fix CVE-2026-6653, heap-use-after-free in xmlParseInternalSubset' \
+        '    (patch from Ubuntu 2.9.14+dfsg-1.3ubuntu3.8).' '' \
+        " -- AI Factory <root@localhost>  $(date -R)" ''; \
+        cat debian/changelog; } > debian/changelog.new \
+    && mv debian/changelog.new debian/changelog \
+    && DEB_BUILD_PROFILES=nopython DEB_BUILD_OPTIONS="parallel=$(nproc)" \
+        dpkg-buildpackage -B -us -uc --source-option=--no-unapply-patches \
+    && patch -p1 -R --dry-run -s -f < debian/patches/CVE-2026-6653.patch \
+    && make -C builddir/main -j"$(nproc)" -s testapi testrecurse \
+    && ./builddir/main/testapi > /dev/null \
+    && ./builddir/main/testrecurse \
+    && mkdir /out \
+    && cp "/build/libxml2_${version}+aifactory1_$(dpkg --print-architecture).deb" /out/
+
 FROM ${BASE_IMAGE}
 
 USER root
@@ -48,6 +115,16 @@ RUN apt-get update \
     && rm -rf /tmp/novnc /var/lib/apt/lists/* /var/cache/apt/archives/* \
     && test -r /usr/share/novnc/core/rfb.js \
     && ! command -v node
+
+# The rebuilt libxml2 must be the same Debian release plus the fix, so it
+# never replaces a newer package from the upgrade above.
+COPY --from=libxml2 /out /tmp/libxml2-fix
+RUN expected="$(dpkg-query -W -f='${Version}' libxml2)+aifactory1" \
+    && test "$(dpkg-deb -f /tmp/libxml2-fix/libxml2_*.deb Version)" = "$expected" \
+    && dpkg -i /tmp/libxml2-fix/libxml2_*.deb \
+    && test "$(dpkg-query -W -f='${Version}' libxml2)" = "$expected" \
+    && apt-mark hold libxml2 \
+    && rm -rf /tmp/libxml2-fix
 
 RUN useradd --create-home --uid 1000 --shell /bin/bash browser
 
