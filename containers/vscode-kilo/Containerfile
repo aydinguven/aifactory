@@ -39,6 +39,11 @@ USER root
 
 # Python and Node.js toolchains, plus ripgrep for the agent's code search
 # (otherwise it tries to download one at runtime, which fails offline).
+# NodeSource's Node.js 22 bundles npm 10.9.x, whose vendored modules carry
+# fixed CVEs (cross-spawn, sigstore, pacote, brace-expansion, ...); npm 11
+# ships the fixed versions. Every npm release still bundles tar 7.5.22 and
+# glob 13.0.6; tar 7.5.24 and glob 13.0.7 (same major, same dependencies)
+# fix CVE-2026-140242 and CVE-2026-118773, so they replace npm's copies.
 # The code-server base is pinned by digest, so the upgrade applies the Debian
 # security updates published since it was built (code-server itself is not
 # an apt package and stays at the pinned version).
@@ -61,6 +66,21 @@ RUN apt-get update \
     && bash /tmp/nodesource_setup.sh \
     && rm -f /tmp/nodesource_setup.sh \
     && apt-get install -y --no-install-recommends nodejs \
+    && npm install --global npm@11.21.3 \
+    && npm_modules="$(npm root --global)/npm/node_modules" \
+    && npm_tmp="$(mktemp -d)" \
+    && for spec in tar@7.5.24 glob@13.0.7; do \
+        name="${spec%@*}"; version="${spec#*@}"; \
+        (cd "${npm_tmp}" && npm pack --silent "${spec}" >/dev/null) \
+        && rm -rf "${npm_modules:?}/${name}" \
+        && mkdir "${npm_modules}/${name}" \
+        && tar -xzf "${npm_tmp}/${name}-${version}.tgz" -C "${npm_modules}/${name}" \
+            --strip-components=1 --no-same-owner \
+        || exit 1; \
+    done \
+    && rm -rf "${npm_tmp}" \
+    && npm --version \
+    && npm cache clean --force \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
@@ -69,6 +89,27 @@ COPY --from=fixuid /out/fixuid /usr/local/bin/fixuid
 RUN chown root:root /usr/local/bin/fixuid \
     && chmod 4755 /usr/local/bin/fixuid \
     && test -f /etc/fixuid/config.yml
+
+# code-server 4.150.0 bundles VS Code's undici 7.29.1, ws 8.21.0 and tar
+# 7.5.22, which have fixed CVEs in later releases of the same major version
+# with the same dependencies. Swap them in place (npm checks the registry
+# integrity hashes) until a code-server release ships them; drop an entry
+# once the bundled version is at least the one listed here.
+RUN set -eu; \
+    modules=/usr/lib/code-server/lib/vscode/node_modules; \
+    tmp="$(mktemp -d)"; \
+    for spec in undici@7.30.1 ws@8.23.0 tar@7.5.24; do \
+        name="${spec%@*}"; version="${spec#*@}"; \
+        test -f "${modules}/${name}/package.json"; \
+        (cd "${tmp}" && npm pack --silent "${spec}" >/dev/null); \
+        rm -rf "${modules:?}/${name}"; \
+        mkdir "${modules}/${name}"; \
+        tar -xzf "${tmp}/${name}-${version}.tgz" -C "${modules}/${name}" \
+            --strip-components=1 --no-same-owner; \
+        test "$(node -p "require('${modules}/${name}/package.json').version")" = "${version}"; \
+    done; \
+    rm -rf "${tmp}" /root/.npm; \
+    node -e 'for (const m of ["undici", "ws", "tar"]) require(process.argv[1] + "/" + m)' "${modules}"
 
 # LanceDB native runtime for codebase indexing, pinned by its lockfile. Kilo
 # Code loads it from KILO_LANCEDB_PATH instead of bundling it.
