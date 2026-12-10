@@ -75,8 +75,8 @@ def test_worker_image_and_quadlet_use_rootful_host_podman_socket():
 
 def test_builtin_vscode_image_installs_pinned_kilo_code():
     code_server_base = (
-        "FROM docker.io/codercom/code-server:4.137.0@"
-        "sha256:57ac684d44deb6fa94317b3e8f3e128dd7fb897fffd95b4efcd16f56ce607971"
+        "FROM docker.io/codercom/code-server:4.150.0@"
+        "sha256:7d9dc40e24bc3629179e3faf6902b3878b2947897e1c0ffa57e4f9b4fe201ceb"
     )
     containerfile = (
         ROOT / "containers" / "vscode-kilo" / "Containerfile"
@@ -94,6 +94,10 @@ def test_builtin_vscode_image_installs_pinned_kilo_code():
     assert '"extensions.autoUpdate":false' in containerfile
     assert '"chat.disableAIFeatures":true' in containerfile
     assert "code-server:latest" not in containerfile
+    # fixuid is setuid root; it is rebuilt with a current Go toolchain.
+    assert "FROM ${GO_IMAGE} AS fixuid" in containerfile
+    assert "COPY --from=fixuid /out/fixuid /usr/local/bin/fixuid" in containerfile
+    assert "chmod 4755 /usr/local/bin/fixuid" in containerfile
     for retired in ("vscode-empty", "vscode-python", "vscode-react", "vscode-java"):
         assert not (ROOT / "containers" / retired).exists()
 

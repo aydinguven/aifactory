@@ -18,6 +18,9 @@ USER root
 # browser fixes. The base image is pinned by digest, so the upgrade applies the
 # Debian security updates published since it was built.
 # The fonts cover Latin/Turkish and CJK text, code blocks and emoji.
+# noVNC is unpacked from its .deb rather than installed: only its static RFB
+# library is served, and the package's hard dependency on Node.js would add a
+# runtime (nodejs, undici, ...) with a steady stream of CVEs that nothing uses.
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
@@ -30,14 +33,21 @@ RUN apt-get update \
         fonts-noto-color-emoji \
         fonts-noto-core \
         libnss3-tools \
-        novnc \
         openbox \
         tigervnc-standalone-server \
         tzdata \
         websockify \
         x11-xserver-utils \
         xclip \
-    && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*
+    && mkdir /tmp/novnc \
+    && cd /tmp/novnc \
+    && apt-get download novnc \
+    && dpkg-deb -x novnc_*.deb root \
+    && cp -a root/usr/share/novnc /usr/share/novnc \
+    && cd / \
+    && rm -rf /tmp/novnc /var/lib/apt/lists/* /var/cache/apt/archives/* \
+    && test -r /usr/share/novnc/core/rfb.js \
+    && ! command -v node
 
 RUN useradd --create-home --uid 1000 --shell /bin/bash browser
 

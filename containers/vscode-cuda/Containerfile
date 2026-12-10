@@ -13,10 +13,21 @@
 # vscode-kilo; the release smoke test checks the version against vscode-kilo.
 # 0.13.4 or newer: older uv trusts a compromised emSign root (CVE-2026-119327).
 ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.13.13@sha256:b22461f453ec935bce4a4c3f81f6a0b108868936a28d19ba268187a561bb27af
+# Go toolchain for rebuilding fixuid (below).
+ARG GO_IMAGE=docker.io/library/golang:1.27.5-trixie@sha256:523e75d7317f946a01ec5c2be132f9b54a7440a23c82cc1c05410652921e8001
 FROM ${UV_IMAGE} AS uv
 
+# code-server's entrypoint runs fixuid, a setuid-root helper, on every start.
+# The copy in the code-server image is v0.6.0 built in 2023 with Go 1.20.7,
+# whose standard library has dozens of fixed CVEs; rebuild the same release
+# with a current Go toolchain (module checksums verified by the Go sumdb).
+FROM ${GO_IMAGE} AS fixuid
+ARG FIXUID_VERSION=v0.6.0
+RUN CGO_ENABLED=0 GOBIN=/out go install -trimpath -ldflags='-s -w' \
+        "github.com/boxboat/fixuid@${FIXUID_VERSION}"
+
 # Same pinned code-server (Debian 13) base as vscode-kilo.
-FROM docker.io/codercom/code-server:4.137.0@sha256:57ac684d44deb6fa94317b3e8f3e128dd7fb897fffd95b4efcd16f56ce607971
+FROM docker.io/codercom/code-server:4.150.0@sha256:7d9dc40e24bc3629179e3faf6902b3878b2947897e1c0ffa57e4f9b4fe201ceb
 
 ARG KILO_CODE_VERSION=7.8.17
 ARG KILO_CODE_VSIX_URL=https://open-vsx.org/api/kilocode/kilo-code/linux-x64/${KILO_CODE_VERSION}/file/kilocode.kilo-code-${KILO_CODE_VERSION}@linux-x64.vsix
@@ -110,6 +121,10 @@ ENV CUDA_HOME=/usr/local/cuda \
     PATH=/usr/local/cuda/bin:${PATH}
 
 COPY --from=uv /uv /uvx /usr/local/bin/
+COPY --from=fixuid /out/fixuid /usr/local/bin/fixuid
+RUN chown root:root /usr/local/bin/fixuid \
+    && chmod 4755 /usr/local/bin/fixuid \
+    && test -f /etc/fixuid/config.yml
 
 # LanceDB native runtime for codebase indexing, pinned by its lockfile. Kilo
 # Code loads it from KILO_LANCEDB_PATH instead of bundling it.

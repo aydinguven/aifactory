@@ -27,6 +27,10 @@ RUN mamba install --yes nodejs=22 \
 
 # Install common Python data science libraries and Jupyter AI 3 with notebook
 # magic commands. The metapackage includes the ACP client and persona manager.
+# setuptools: the base image ships 70.x (CVE-2025-47273 and later advisories).
+# nbclassic (the classic Notebook UI) is removed: AI Factory opens JupyterLab
+# (/lab), nothing requires it, and its bundled moment and underscore copies
+# carry unfixed CVEs (no nbclassic release updates them).
 RUN pip install --no-cache-dir \
     numpy \
     pandas \
@@ -34,7 +38,9 @@ RUN pip install --no-cache-dir \
     requests \
     httpx \
     uv \
-    "jupyter-ai[magics]==3.1.3"
+    "setuptools>=84.1.0" \
+    "jupyter-ai[magics]==3.1.3" \
+    && pip uninstall --yes nbclassic
 
 # Keep the bundled Claude ACP persona implementation and stable persona ID,
 # changing only the name and avatar shown to AI Factory users.
@@ -46,7 +52,12 @@ RUN python /tmp/rename_claude_persona.py /tmp/tcmb_emblem.svg
 # same known pair. Claude Code remains available in the terminal, but the ACP
 # adapter uses its bundled compatible runtime unless an operator explicitly
 # overrides CLAUDE_CODE_EXECUTABLE.
-RUN npm install --global \
+#
+# conda's Node.js 22 bundles npm 10.9.x, whose vendored modules (cross-spawn,
+# sigstore, pacote, brace-expansion, ip-address, picomatch, ...) carry fixed
+# CVEs; npm 11 ships the fixed versions and supports Node 22.9 and newer.
+RUN npm install --global npm@11.21.3 \
+    && npm install --global \
     @anthropic-ai/claude-code@2.1.251 \
     @agentclientprotocol/claude-agent-acp@0.70.0 \
     && npm cache clean --force
