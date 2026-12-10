@@ -11,11 +11,41 @@
 #
 # Keep KILO_CODE_VERSION, its checksum, lancedb/ and LocalMCP.sh identical to
 # vscode-kilo; the release smoke test checks the version against vscode-kilo.
-# 0.13.4 or newer: older uv trusts a compromised emSign root (CVE-2026-119327).
-ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.13.13@sha256:b22461f453ec935bce4a4c3f81f6a0b108868936a28d19ba268187a561bb27af
+# uv is built from its 0.13.13 source release with uv-build/reqsign-0.21.patch:
+# upstream uv 0.13.13 (the latest; 0.13.4 or newer is needed for
+# CVE-2026-119327) links reqsign 0.20 and with it the rsa crate 0.9.10
+# (RUSTSEC-2023-0071, Marvin timing). reqsign 0.21 moves to rsa 0.10.0; the
+# patch updates Cargo.lock and passes reqsign::default_context() to the
+# three signer constructors whose signature changed. cargo-auditable records
+# the dependencies in the binary, as upstream's builds do, so scanners see
+# them. Thin LTO keeps the build to about ten minutes on four cores (upstream
+# uses fat LTO). Go back to the upstream image once a uv release has rsa 0.10.
+ARG RUST_IMAGE=docker.io/library/rust:1.100.0-trixie@sha256:e84068000361bf3d4a5ba2b7647f62893528b1eb9f847d7a23b493f5ce8ea254
+ARG UV_SDIST_URL=https://files.pythonhosted.org/packages/d3/d3/495d1f84c27ccde40c4a18b05189488782a3796bbbf4f3e8a6567ccb6b49/uv-0.13.13.tar.gz
+ARG UV_SDIST_SHA256=27e52e46bbb9d6e50c7ddc04e8a836348d122fdd3a7b0a6b96c53ee75ea3d1d4
+ARG CARGO_AUDITABLE_VERSION=0.7.8
 # Go toolchain for rebuilding fixuid (below).
 ARG GO_IMAGE=docker.io/library/golang:1.27.5-trixie@sha256:523e75d7317f946a01ec5c2be132f9b54a7440a23c82cc1c05410652921e8001
-FROM ${UV_IMAGE} AS uv
+FROM ${RUST_IMAGE} AS uv
+ARG UV_SDIST_URL
+ARG UV_SDIST_SHA256
+ARG CARGO_AUDITABLE_VERSION
+COPY uv-build/reqsign-0.21.patch /tmp/reqsign-0.21.patch
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends cmake \
+    && rm -rf /var/lib/apt/lists/* \
+    && cargo install --locked cargo-auditable --version "${CARGO_AUDITABLE_VERSION}" \
+    && curl -fsSL "${UV_SDIST_URL}" -o /tmp/uv.tar.gz \
+    && echo "${UV_SDIST_SHA256}  /tmp/uv.tar.gz" | sha256sum -c - \
+    && mkdir /tmp/uv \
+    && tar -xzf /tmp/uv.tar.gz -C /tmp/uv --strip-components=1 \
+    && cd /tmp/uv \
+    && patch -p1 < /tmp/reqsign-0.21.patch \
+    && CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+        cargo auditable build --release --locked --bin uv --bin uvx \
+    && install -m 0755 target/release/uv /uv \
+    && install -m 0755 target/release/uvx /uvx \
+    && /uv --version
 
 # code-server's entrypoint runs fixuid, a setuid-root helper, on every start.
 # The copy in the code-server image is v0.6.0 built in 2023 with Go 1.20.7,
@@ -209,6 +239,28 @@ RUN set -eu; \
     node -e 'for (const m of ["undici", "ws", "tar"]) require(process.argv[1] + "/" + m); if (!require(process.argv[1] + "/katex").renderToString("x^2").includes("katex-mathml")) process.exit(1)' "${modules}"; \
     cd /usr/lib/code-server/lib/vscode; \
     node --input-type=module -e 'import * as tar from "tar"; if (typeof tar.x !== "function") process.exit(1)'
+
+# VS Code's built-in markdown-math extension (Markdown preview and notebook
+# math) bundles its own KaTeX 0.16.21 (CVE-2026-103923) inside dist/ and
+# notebook-out/, where the swap above cannot reach it. markdown-math/ holds
+# the extension's sources from VS Code 1.150.0, unchanged, and rebuilds
+# them with VS Code's esbuild options and KaTeX 0.18.2 (the same renderer
+# output apart from the CSS class names, which its stylesheet follows).
+# Drop this once code-server ships a VS Code with KaTeX 0.18.2 or later.
+COPY markdown-math /tmp/markdown-math
+RUN set -eu; \
+    ext=/usr/lib/code-server/lib/vscode/extensions/markdown-math; \
+    test "$(node -p "require('${ext}/package.json').version")" = "10.0.0"; \
+    cd /tmp/markdown-math; \
+    npm ci --ignore-scripts --no-audit --no-fund; \
+    rm -f "${ext}/dist/extension.js" "${ext}/dist/extension.js.map"; \
+    node build.mjs "${ext}"; \
+    grep -q 'version:"0.18.2"' "${ext}/dist/extension.js"; \
+    grep -q 'version:"0.18.2"' "${ext}/notebook-out/katex.js"; \
+    ! grep -q 'version:"0.16' "${ext}/dist/extension.js" "${ext}/notebook-out/katex.js"; \
+    node -e 'const M = require("module"), load = M._load; M._load = function (r, ...a) { return r === "vscode" ? { workspace: { getConfiguration: () => ({ get: (k, d) => d }), onDidChangeConfiguration: () => ({}) }, commands: {} } : load.call(this, r, ...a) }; if (typeof require(process.argv[1]).activate({ subscriptions: [] }).extendMarkdownIt !== "function") process.exit(1)' "${ext}/dist/extension.js"; \
+    cd /; \
+    rm -rf /tmp/markdown-math /root/.npm
 
 # LanceDB native runtime for codebase indexing, pinned by its lockfile. Kilo
 # Code loads it from KILO_LANCEDB_PATH instead of bundling it.

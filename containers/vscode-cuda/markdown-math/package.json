@@ -1,0 +1,14 @@
+{
+  "name": "markdown-math-rebuild",
+  "version": "1.150.0",
+  "private": true,
+  "description": "Rebuilds VS Code 1.150.0's built-in markdown-math extension (src/ and notebook/ are its sources, MIT, unchanged) with KaTeX 0.18.2. See build.mjs.",
+  "dependencies": {
+    "@vscode/markdown-it-katex": "1.1.2",
+    "esbuild": "0.28.2",
+    "katex": "0.18.2"
+  },
+  "overrides": {
+    "katex": "$katex"
+  }
+}

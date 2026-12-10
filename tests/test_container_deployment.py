@@ -360,3 +360,42 @@ def test_images_with_npm_run_it_on_tar_8_through_one_compat_layer():
         assert "tar/node_modules/tar=tar@8.1.7" in containerfile
         assert "tar@7." not in containerfile
         assert "npm install --offline --no-audit --no-fund ../pack-check-1.0.0.tgz" in containerfile
+
+
+def test_vscode_images_rebuild_markdown_math_with_patched_katex():
+    # VS Code's markdown-math extension bundles KaTeX; both VS Code images
+    # rebuild it from the same pinned sources with KaTeX 0.18.2.
+    files = ("package.json", "package-lock.json", "build.mjs", "src/extension.ts", "notebook/katex.ts")
+    copies = [
+        tuple((ROOT / "containers" / image / "markdown-math" / name).read_bytes() for name in files)
+        for image in ("vscode-kilo", "vscode-cuda")
+    ]
+    assert copies[0] == copies[1]
+
+    lock = json.loads((ROOT / "containers/vscode-kilo/markdown-math/package-lock.json").read_text(encoding="utf-8"))
+    katex = {path: entry["version"] for path, entry in lock["packages"].items() if path.endswith("node_modules/katex")}
+    assert katex == {"node_modules/katex": "0.18.2"}
+
+    for image in ("vscode-kilo", "vscode-cuda"):
+        containerfile = (ROOT / "containers" / image / "Containerfile").read_text(encoding="utf-8")
+        assert "COPY markdown-math /tmp/markdown-math" in containerfile
+        assert 'node build.mjs "${ext}"' in containerfile
+        assert """! grep -q 'version:"0.16'""" in containerfile
+
+
+def test_images_with_uv_build_it_with_the_reqsign_patch():
+    # uv is built from source with reqsign 0.21 (rsa 0.10) until a uv release
+    # has it; every image uses the same patch and the same pinned sdist.
+    images = ("vscode-kilo", "vscode-cuda", "jupyter-python")
+    patches = {(ROOT / "containers" / image / "uv-build" / "reqsign-0.21.patch").read_bytes() for image in images}
+    assert len(patches) == 1
+    patch = patches.pop().decode("utf-8")
+    assert '-reqsign = { version = "0.20.0"' in patch and '+reqsign = { version = "0.21.0"' in patch
+    assert '+  "default-crypto",' in patch
+    for image in images:
+        containerfile = (ROOT / "containers" / image / "Containerfile").read_text(encoding="utf-8")
+        assert "ARG UV_IMAGE" not in containerfile
+        assert "ARG UV_SDIST_SHA256=27e52e46bbb9d6e50c7ddc04e8a836348d122fdd3a7b0a6b96c53ee75ea3d1d4" in containerfile
+        assert "patch -p1 < /tmp/reqsign-0.21.patch" in containerfile
+        assert "cargo auditable build --release --locked --bin uv --bin uvx" in containerfile
+        assert "COPY --from=uv /uv /uvx " in containerfile
