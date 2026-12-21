@@ -629,7 +629,9 @@ async def trigger_bamboo_build(release_id: str) -> None:
             project = await db.get(K8sProject, application.project_id) if application else None
             if application is None or project is None:
                 raise BambooTriggerError("Kubernetes uygulaması veya projesi artık bulunamıyor.")
-            variables = retag_variables(project.rfs_code, application.app_name, release.version)
+            variables = retag_variables(
+                project.rfs_code, application.app_name, release.version, release.target
+            )
             result_key, result_url = await queue_retag_build(config, variables)
         except asyncio.CancelledError:
             raise

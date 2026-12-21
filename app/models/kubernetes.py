@@ -26,6 +26,13 @@ class ImageReleaseStatus:
     TERMINAL = frozenset({PUBLISHED, FAILED})
 
 
+class ReleaseTarget:
+    """Sent to the Bamboo plan as pkg.target; "" on releases made before the choice existed."""
+
+    RELEASE_CANDIDATE = "RC"  # test
+    RELEASE = "RL"  # production
+
+
 class BambooTriggerStatus:
     """Bamboo retag trigger of a published release; "" when the integration was off."""
 
@@ -108,6 +115,8 @@ class MlflowImageRelease(Base):
     run_id: Mapped[str] = mapped_column(String(128), default="", nullable=False)
     source_uri: Mapped[str] = mapped_column(Text, default="", nullable=False)
     version: Mapped[str] = mapped_column(String(32), nullable=False)
+    # ReleaseTarget: release candidate (test) or release (production).
+    target: Mapped[str] = mapped_column(String(8), default="", nullable=False)
     image_ref: Mapped[str] = mapped_column(String(1024), default="", nullable=False)
     source_ref: Mapped[str] = mapped_column(String(1024), default="", nullable=False)
     digest: Mapped[str] = mapped_column(String(128), default="", nullable=False)

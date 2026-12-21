@@ -6,12 +6,15 @@ import pytest
 from sqlalchemy import select
 
 import app.routes.image_release_routes as release_routes
+from app.models.bamboo_settings import BambooSettings
 from app.models.deploy_registry_settings import DeployRegistrySettings
 from app.models.kubernetes import (
+    BambooTriggerStatus,
     ImageReleaseStatus,
     K8sApplication,
     K8sProject,
     MlflowImageRelease,
+    MlflowImageReleaseEvent,
 )
 from app.models.mlflow_deployment import MlflowModelBuild, MlflowModelBuildStatus
 from app.models.model_container_registry_settings import ModelContainerRegistrySettings
@@ -264,6 +267,7 @@ def _payload(application: K8sApplication, **changes) -> dict:
         "model_name": MODEL,
         "model_version": "3",
         "version": "1.0.0",
+        "target": "RC",
         **changes,
     }
 
@@ -340,3 +344,167 @@ async def test_first_release_creates_the_application_bound_to_its_model(client, 
     assert response.status_code == 400
     applications = (await db_session.execute(select(K8sApplication.app_name))).scalars().all()
     assert sorted(applications) == ["mbnllmdml-cashflowai", "mbnllmdml-swiftanomaly"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", ["RC", "RL", ""])
+async def test_bamboo_receives_the_release_target(db_session, monkeypatch, fake_registry, target):
+    user, application = await _seed(db_session)
+    release = MlflowImageRelease(
+        user_id=user.id,
+        application_id=application.id,
+        model_name=MODEL,
+        model_version="3",
+        version="1.0.0",
+        target=target,
+        status=ImageReleaseStatus.PUBLISHED,
+        bamboo_status=BambooTriggerStatus.PENDING,
+    )
+    db_session.add_all(
+        [
+            release,
+            BambooSettings(
+                id=1,
+                enabled=True,
+                base_url="https://bamboo.internal",
+                plan_key="AIMLOPS-RETAG",
+                encrypted_token=encrypt_secret("token"),
+            ),
+        ]
+    )
+    await db_session.commit()
+    sent = []
+
+    async def fake_queue(config, variables):
+        sent.append(variables)
+        return "AIMLOPS-RETAG-1", ""
+
+    monkeypatch.setattr(service, "queue_retag_build", fake_queue)
+
+    await service.trigger_bamboo_build(release.id)
+
+    expected = {
+        "bamboo.variable.pkg.groupid": "MBNLLMD",
+        "bamboo.variable.pkg.name": "MBNLLMDML-SWIFTANOMALY",
+        "bamboo.variable.pkg.vers": "1.0.0",
+        "bamboo.variable.pkg.img.name": "mbnllmd/mbnllmdml-swiftanomaly:1.0.0",
+    }
+    if target:  # releases from before the choice existed send no target
+        expected["bamboo.variable.pkg.target"] = target
+    assert sent == [expected]
+
+
+@pytest.mark.asyncio
+async def test_publish_api_stores_a_valid_target(client, db_session, monkeypatch):
+    _, application = await _seed(db_session)
+    headers, user_id = await _headers(client, "publisher")
+    user = await db_session.get(User, user_id)
+    user.auth_source = "active_directory"
+    await db_session.commit()
+
+    async def fake_client(db, user_id):
+        return FakeMlflowClient()
+
+    monkeypatch.setattr(release_routes, "get_mlflow_client", fake_client)
+
+    missing = _payload(application)
+    del missing["target"]
+    for payload in (missing, _payload(application, target="PROD")):
+        response = await client.post("/api/mlflow/image-releases", json=payload, headers=headers)
+        assert response.status_code == 422
+
+    response = await client.post(
+        "/api/mlflow/image-releases", json=_payload(application, target="RL"), headers=headers
+    )
+    assert response.status_code == 202, response.text
+    assert response.json()["target"] == "RL"
+    release = (await db_session.execute(select(MlflowImageRelease))).scalar_one()
+    assert release.target == "RL"
+
+
+@pytest.mark.asyncio
+async def test_promote_sends_the_tested_image_to_production_once(
+    client, db_session, monkeypatch, fake_registry
+):
+    _, application = await _seed(db_session)
+    headers, user_id = await _headers(client, "publisher")
+    user = await db_session.get(User, user_id)
+    user.auth_source = "active_directory"
+    release = MlflowImageRelease(
+        user_id=user_id,
+        application_id=application.id,
+        model_name=MODEL,
+        model_version="3",
+        version="1.0.0",
+        target="RC",
+        image_ref=DEPLOY_REF,
+        digest="sha256:tested",
+        status=ImageReleaseStatus.PUBLISHED,
+        bamboo_status=BambooTriggerStatus.FAILED,
+    )
+    bamboo = BambooSettings(
+        id=1,
+        enabled=True,
+        base_url="https://bamboo.internal",
+        plan_key="AIMLOPS-RETAG",
+        encrypted_token=encrypt_secret("token"),
+    )
+    db_session.add_all([release, bamboo])
+    await db_session.commit()
+    monkeypatch.setattr(release_routes, "registry_tag_digest", service.registry_tag_digest)
+    sent = []
+
+    async def fake_queue(config, variables):
+        sent.append(variables)
+        return "AIMLOPS-RETAG-2", ""
+
+    monkeypatch.setattr(service, "queue_retag_build", fake_queue)
+    url = f"/api/mlflow/image-releases/{release.id}/promote"
+
+    async def promote() -> int:
+        return (await client.post(url, headers=headers)).status_code
+
+    # The test plan never reached Bamboo.
+    fake_registry["tags"][DEPLOY_REF] = "sha256:tested"
+    assert await promote() == 409
+    release.bamboo_status = BambooTriggerStatus.QUEUED
+    release.bamboo_result_key = "AIMLOPS-RETAG-1"
+    await db_session.commit()
+    # The tag is gone, or holds something else than the tested image.
+    fake_registry["tags"].clear()
+    assert await promote() == 409
+    fake_registry["tags"][DEPLOY_REF] = "sha256:other"
+    assert await promote() == 409
+    fake_registry["tags"][DEPLOY_REF] = "sha256:tested"
+    application.enabled = False
+    await db_session.commit()
+    assert await promote() == 409
+    application.enabled = True
+    bamboo.enabled = False
+    await db_session.commit()
+    assert await promote() == 503
+    bamboo.enabled = True
+    await db_session.commit()
+    await db_session.refresh(release)
+    assert release.target == "RC"
+
+    # Someone else's release cannot be promoted.
+    other_headers, _ = await _headers(client, "stranger")
+    assert (await client.post(url, headers=other_headers)).status_code == 403
+
+    response = await client.post(url, headers=headers)
+    assert response.status_code == 202, response.text
+    assert response.json()["target"] == "RL"
+    assert response.json()["bamboo_status"] == BambooTriggerStatus.PENDING
+    assert await promote() == 409
+
+    await service.trigger_pending_bamboo_builds()
+    assert await promote() == 409
+    [variables] = sent
+    assert variables["bamboo.variable.pkg.target"] == "RL"
+    assert variables["bamboo.variable.pkg.vers"] == "1.0.0"
+    assert fake_registry["copies"] == []
+    await db_session.refresh(release)
+    assert release.bamboo_result_key == "AIMLOPS-RETAG-2"
+    messages = (await db_session.execute(select(MlflowImageReleaseEvent.message))).scalars().all()
+    assert any("publisher" in message and "sha256:tested" in message for message in messages)

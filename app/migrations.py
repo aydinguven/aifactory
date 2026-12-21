@@ -19,7 +19,7 @@ from app.config import settings
 from app.database import engine, init_db
 
 
-CURRENT_SCHEMA_VERSION = 42
+CURRENT_SCHEMA_VERSION = 43
 # ai_config_digest of the workspaces migration 33 moved off TCMB Code.
 TCMB_CODE_MIGRATED_DIGEST = "tcmb-code-migrated"
 
@@ -1098,6 +1098,23 @@ async def _enforce_mlflow_image_references(conn) -> None:
             )
 
 
+async def _add_image_release_target(conn) -> None:
+    """Test (RC) or production (RL) choice; existing releases keep an empty target."""
+    existing = await conn.run_sync(
+        lambda sync_conn: {
+            column["name"]
+            for column in inspect(sync_conn).get_columns("mlflow_image_releases")
+        }
+    )
+    if "target" not in existing:
+        await conn.execute(
+            text(
+                "ALTER TABLE mlflow_image_releases "
+                "ADD COLUMN target VARCHAR(8) NOT NULL DEFAULT ''"
+            )
+        )
+
+
 async def _add_image_release_bamboo_columns(conn) -> None:
     """Track the Bamboo retag plan queued after each published release."""
     wanted = {
@@ -1284,6 +1301,9 @@ async def upgrade() -> None:
         if 42 not in applied:
             await _add_template_access(conn)
             await _record_version(conn, 42, "workspace template access rules and AD groups")
+        if 43 not in applied:
+            await _add_image_release_target(conn)
+            await _record_version(conn, 43, "test/prod target of Kubernetes image releases")
 
 
 async def current_version() -> int:

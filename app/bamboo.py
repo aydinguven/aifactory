@@ -113,14 +113,20 @@ def bamboo_settings_out(config: BambooConfig, record: BambooSettings | None) -> 
     )
 
 
-def retag_variables(rfs_code: str, app_name: str, version: str) -> dict[str, str]:
+def retag_variables(
+    rfs_code: str, app_name: str, version: str, target: str = ""
+) -> dict[str, str]:
     """Plan variables; Bamboo requires upper-case package and lower-case image names."""
-    return {
+    variables = {
         "bamboo.variable.pkg.groupid": rfs_code.upper(),
         "bamboo.variable.pkg.name": app_name.upper(),
         "bamboo.variable.pkg.vers": version,
         "bamboo.variable.pkg.img.name": f"{image_repository(rfs_code, app_name)}:{version}".lower(),
     }
+    # Releases made before the test/prod choice have no target: never guess one.
+    if target:
+        variables["bamboo.variable.pkg.target"] = target
+    return variables
 
 
 async def queue_retag_build(config: BambooConfig, variables: dict[str, str]) -> tuple[str, str]:

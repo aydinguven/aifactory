@@ -13,6 +13,7 @@
     return data;
   };
   const terminalStatuses = new Set(["running", "failed", "stopped"]);
+  const RELEASE_TARGETS = {RC: "Release Candidate (Test)", RL: "Release (Prod)"};
   const releaseTerminalStatuses = new Set(["published", "failed"]);
   const RELEASE_VERSION = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/;
   // Kubernetes publishes the image to the deploy registry (Nexus); availability
@@ -71,6 +72,7 @@
       app: document.getElementById("mlflow-deploy-k8s-app"),
       apps: document.getElementById("mlflow-deploy-k8s-apps"),
       version: document.getElementById("mlflow-deploy-k8s-version"),
+      releaseTarget: document.getElementById("mlflow-deploy-k8s-target"),
       namespace: document.getElementById("mlflow-deploy-k8s-namespace"),
       last: document.getElementById("mlflow-deploy-k8s-last"),
       image: document.getElementById("mlflow-deploy-k8s-image"),
@@ -258,6 +260,8 @@
       activeDeployment = null;
       activeRelease = null;
       accessToken = "";
+      // Production is always an explicit choice, never left over from the last release.
+      k8s.releaseTarget.value = "RC";
       selectTarget(button.dataset.deployTarget || "ai-factory");
       document.getElementById("mlflow-deploy-model-name").value = model;
       document.getElementById("mlflow-deploy-model-version").value = version;
@@ -315,6 +319,7 @@
           model_name: document.getElementById("mlflow-deploy-model-name").value,
           model_version: document.getElementById("mlflow-deploy-model-version").value,
           version,
+          target: k8s.releaseTarget.value,
         }),
       });
       activeRelease = release.id;
@@ -423,26 +428,28 @@
       if (background && (root.contains(document.activeElement) || document.querySelector(".modal-backdrop.open"))) return;
       const rows = (data.releases || []).map(item => `<tr>
         <td class="mlflow-job-name" data-label="Uygulama"><div><strong>${esc(item.rfs_code)}/${esc(item.app_name)}</strong><br><span class="text-muted">${esc(item.model_name)} v${esc(item.model_version)}</span><br><span class="text-muted">Namespace: ${esc(item.namespace)}</span></div></td>
-        <td class="mlflow-job-nowrap" data-label="Versiyon"><strong>${esc(item.version)}</strong></td>
+        <td class="mlflow-job-nowrap" data-label="Versiyon"><div><strong>${esc(item.version)}</strong>${item.target ? `<br><span class="text-muted">${esc(RELEASE_TARGETS[item.target] || item.target)}</span>` : ""}</div></td>
         <td class="mlflow-job-status" data-label="Durum"><div><span class="badge ${statusBadge(item.status)}">${esc(statusLabel(item.status))}</span><span class="text-muted mlflow-job-message" title="${esc(item.error_message || item.status_message || "")}">${esc(item.status_message || "")}</span>${bambooLine(item)}</div></td>
         <td class="data-value mlflow-job-ref" data-label="İmaj"><div>${imageCell(item)}</div></td>
         <td class="mlflow-job-nowrap" data-label="Yayınlayan"><div>${esc(item.username)}<br><span class="text-muted">${esc(new Date(item.created_at).toLocaleString("tr-TR"))}</span></div></td>
-        <td class="mlflow-job-actions" data-label="İşlemler"><div class="table-actions">${logButton("release", item.id)}${item.status === "failed" ? ` <button class="btn btn-primary btn-sm" data-release-retry="${esc(item.id)}">Yeniden Dene</button>` : ""}${item.bamboo_status === "failed" ? ` <button class="btn btn-secondary btn-sm" data-bamboo-retry="${esc(item.id)}">Bamboo'yu Yeniden Tetikle</button>` : ""}</div></td>
+        <td class="mlflow-job-actions" data-label="İşlemler"><div class="table-actions">${logButton("release", item.id)}${item.status === "failed" ? ` <button class="btn btn-primary btn-sm" data-release-retry="${esc(item.id)}">Yeniden Dene</button>` : ""}${item.bamboo_status === "failed" ? ` <button class="btn btn-secondary btn-sm" data-bamboo-retry="${esc(item.id)}">Bamboo'yu Yeniden Tetikle</button>` : ""}${item.status === "published" && item.target === "RC" && item.bamboo_status === "queued" ? ` <button class="btn btn-primary btn-sm" data-release-promote="${esc(item.id)}" data-release-name="${esc(`${item.rfs_code}/${item.app_name}:${item.version}`)}">Prod'a Yükselt</button>` : ""}</div></td>
       </tr>`).join("");
       if (rows !== renderedRows) body.innerHTML = renderedRows = rows;
       shell.hidden = !rows;
       setViewStatus(status, rows ? "" : "Henüz Kubernetes yayını yapılmadı.");
     }
     root.addEventListener("click", async event => {
-      const button = event.target.closest("[data-release-retry], [data-bamboo-retry]");
+      const button = event.target.closest("[data-release-retry], [data-bamboo-retry], [data-release-promote]");
       if (!button) return;
       const bamboo = button.hasAttribute("data-bamboo-retry");
+      const promote = button.hasAttribute("data-release-promote");
+      if (promote && !confirm(`${button.dataset.releaseName} Prod'a yükseltilsin mi? Test edilen imaj yeniden oluşturulmadan Release (Prod) olarak Bamboo'ya gönderilir. Bu işlem geri alınamaz.`)) return;
       if (bamboo && !confirm("Bamboo planı yeniden tetiklensin mi? Önceki tetikleme Bamboo'ya ulaştıysa Jira görevleri tekrar açılabilir.")) return;
       setViewStatus(actionStatus, "");
       button.disabled = true;
       try {
-        const releaseId = bamboo ? button.dataset.bambooRetry : button.dataset.releaseRetry;
-        await fetchJson(`/api/mlflow/image-releases/${encodeURIComponent(releaseId)}/${bamboo ? "bamboo-retry" : "retry"}`, {method: "POST"});
+        const releaseId = button.dataset.releasePromote || button.dataset.bambooRetry || button.dataset.releaseRetry;
+        await fetchJson(`/api/mlflow/image-releases/${encodeURIComponent(releaseId)}/${promote ? "promote" : bamboo ? "bamboo-retry" : "retry"}`, {method: "POST"});
         await load();
       } catch (value) {
         setViewStatus(actionStatus, value.message, "error");
@@ -490,7 +497,7 @@
         ? `${detail.rfs_code}/${detail.app_name}:${detail.version}`
         : detail.name;
       kicker.textContent = job.kind === "release"
-        ? `Kubernetes yayını · ${detail.model_name} v${detail.model_version}`
+        ? `Kubernetes yayını · ${detail.model_name} v${detail.model_version}${detail.target ? ` · ${RELEASE_TARGETS[detail.target] || detail.target}` : ""}`
         : `Model deployment · ${detail.model_name} v${detail.model_version}`;
       badge.textContent = statusLabel(detail.status);
       badge.className = `badge ${statusBadge(detail.status)}`;

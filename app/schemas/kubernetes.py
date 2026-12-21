@@ -297,6 +297,8 @@ class ImageReleaseCreate(BaseModel):
     model_name: str = Field(min_length=1, max_length=255)
     model_version: str = Field(min_length=1, max_length=64)
     version: str = Field(min_length=5, max_length=32)
+    # RC: release candidate (test), RL: release (production).
+    target: Literal["RC", "RL"]
 
     model_config = {"str_strip_whitespace": True}
 
@@ -335,6 +337,7 @@ class ImageReleaseOut(BaseModel):
     model_version: str
     run_id: str
     version: str
+    target: str = ""
     image_ref: str
     digest: str
     mlflow_tagged: bool

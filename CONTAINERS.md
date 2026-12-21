@@ -327,14 +327,22 @@ Secrets and `envFrom`, never through AI Factory or the image.
   published release queues that plan, which re-tags the image and opens the
   Jira tasks. The controller sends `POST {url}/rest/api/latest/queue/{plan}`
   (form-urlencoded) with `bamboo.variable.pkg.groupid` (RFS code, upper
-  case), `pkg.name` (app name, upper case), `pkg.vers` (`X.Y.Z`) and
-  `pkg.img.name` (`rfs_code/app_name:X.Y.Z`, lower case, no registry host).
+  case), `pkg.name` (app name, upper case), `pkg.vers` (`X.Y.Z`),
+  `pkg.img.name` (`rfs_code/app_name:X.Y.Z`, lower case, no registry host)
+  and `pkg.target`: `RC` for Release Candidate (Test) or `RL` for Release
+  (Prod), as picked in the deploy modal. Releases made before this choice
+  existed are sent without `pkg.target`.
   The trigger is recorded with the PUBLISHED state and sent by the release
   worker, so a restart does not lose it. A Bamboo failure never fails the
   release: the list shows `Bamboo: başarısız` and **Bamboo'yu Yeniden
   Tetikle**. A request cut off by a controller restart is marked failed
   rather than resent, because sending it twice would open duplicate Jira
   tasks; check Bamboo before retrying it.
+- **Prod'a Yükselt** on a Release Candidate (Test) release whose Bamboo plan
+  was queued sends the same version to production: nothing is rebuilt or
+  copied, the plan is queued again with `pkg.target=RL`. It is refused when
+  the registry tag is gone or its digest is no longer the published one.
+  AI Factory does not know whether the test succeeded; that is the user's call.
 
 For one-file transfer into an air gap, a connected builder can produce a
 separate checksummed image pack:

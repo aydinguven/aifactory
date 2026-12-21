@@ -59,7 +59,7 @@
   <div class="card-header">
     <div>
       <h2 class="card-title">Bamboo Retag Planı (Jira)</h2>
-      <p class="admin-section-description">Her imaj yayını tamamlandığında bu Bamboo planı kuyruğa alınır; plan imajı yeniden etiketler ve Jira görevlerini açar. Gönderilen değişkenler: <code>pkg.groupid</code> (RFS kodu, büyük harf), <code>pkg.name</code> (uygulama adı, büyük harf), <code>pkg.vers</code> ve <code>pkg.img.name</code> (<code>rfskodu/uygulama-adı:X.Y.Z</code>, küçük harf).</p>
+      <p class="admin-section-description">Her imaj yayını tamamlandığında bu Bamboo planı kuyruğa alınır; plan imajı yeniden etiketler ve Jira görevlerini açar. Gönderilen değişkenler: <code>pkg.groupid</code> (RFS kodu, büyük harf), <code>pkg.name</code> (uygulama adı, büyük harf), <code>pkg.vers</code>, <code>pkg.img.name</code> (<code>rfskodu/uygulama-adı:X.Y.Z</code>, küçük harf) ve <code>pkg.target</code> (<code>RC</code>: Release Candidate / Test, <code>RL</code>: Release / Prod).</p>
     </div>
     <span id="bamboo-status-badge" class="badge {% if bamboo and bamboo.enabled %}badge-running{% else %}badge-stopped{% endif %}">{% if bamboo and bamboo.enabled %}Etkin{% else %}Devre Dışı{% endif %}</span>
   </div>

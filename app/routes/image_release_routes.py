@@ -1,5 +1,6 @@
 """Kubernetes target of the MLflow deploy modal: publish images to the deploy registry."""
 
+import asyncio
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -7,6 +8,11 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.dependencies import get_current_user
+from app.bamboo import (
+    BambooConfigurationError,
+    effective_bamboo_config,
+    validate_bamboo_config,
+)
 from app.database import get_db
 from app.deploy_registry import (
     DeployRegistryConfigurationError,
@@ -34,6 +40,7 @@ from app.models.kubernetes import (
     K8sProject,
     MlflowImageRelease,
     MlflowImageReleaseEvent,
+    ReleaseTarget,
 )
 from app.models.mlflow_deployment import MlflowModelBuild, MlflowModelBuildStatus
 from app.models.user import User, UserRole
@@ -54,8 +61,14 @@ from app.schemas.kubernetes import (
     KubernetesOptions,
     KubernetesProjectOption,
 )
+from app.workspace_image_service import WorkspaceImageError, registry_tag_digest
 
 image_release_router = APIRouter(prefix="/api/mlflow", tags=["MLflow"])
+
+RELEASE_TARGET_LABELS = {
+    ReleaseTarget.RELEASE_CANDIDATE: "Release Candidate (Test)",
+    ReleaseTarget.RELEASE: "Release (Prod)",
+}
 
 
 def _release_out(
@@ -79,6 +92,7 @@ def _release_out(
         model_version=release.model_version,
         run_id=release.run_id,
         version=release.version,
+        target=release.target or "",
         image_ref=release.image_ref,
         digest=release.digest,
         mlflow_tagged=release.mlflow_tagged,
@@ -318,6 +332,7 @@ async def create_image_release(
             run_id=str(version.get("run_id") or ""),
             source_uri=str(version.get("source") or ""),
             version=payload.version,
+            target=payload.target,
             status=ImageReleaseStatus.QUEUED,
             status_message="Yayın kuyruğa alındı.",
         )
@@ -333,7 +348,7 @@ async def create_image_release(
             db,
             release,
             f"{payload.model_name} v{payload.model_version}, {repository}:{payload.version} "
-            "olarak yayın kuyruğuna alındı.",
+            f"olarak yayın kuyruğuna alındı (hedef: {RELEASE_TARGET_LABELS[payload.target]}).",
         )
     await db.refresh(release)
     return _release_out(
@@ -485,6 +500,93 @@ async def retry_bamboo_trigger(
             detail="Yalnızca Bamboo tetiklemesi başarısız olan yayınlar yeniden denenebilir.",
         )
     await append_release_event(db, release, "Bamboo retag planı yeniden tetiklenecek.")
+    await db.commit()
+    await db.refresh(release)
+    return await _detailed_release_out(db, release)
+
+
+@image_release_router.post(
+    "/image-releases/{release_id}/promote", response_model=ImageReleaseOut, status_code=202
+)
+async def promote_image_release(
+    release_id: str,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+):
+    """Send an RC release to production: same image, Bamboo plan queued with pkg.target=RL."""
+    release = await _visible_release(db, release_id, current_user)
+    if not can_publish_images(current_user):
+        raise HTTPException(status_code=403, detail="Kubernetes imaj yayını için yetkiniz yok.")
+    promotable = (
+        MlflowImageRelease.id == release.id,
+        MlflowImageRelease.status == ImageReleaseStatus.PUBLISHED,
+        MlflowImageRelease.target == ReleaseTarget.RELEASE_CANDIDATE,
+        MlflowImageRelease.bamboo_status == BambooTriggerStatus.QUEUED,
+    )
+    not_promotable = HTTPException(
+        status_code=409,
+        detail=(
+            "Yalnızca Bamboo planı kuyruğa alınmış Release Candidate (Test) yayınları "
+            "Prod'a yükseltilebilir."
+        ),
+    )
+    if (await db.execute(select(MlflowImageRelease.id).where(*promotable))).first() is None:
+        raise not_promotable
+    application = await db.get(K8sApplication, release.application_id)
+    project = await db.get(K8sProject, application.project_id) if application else None
+    if application is None or project is None or not (application.enabled and project.enabled):
+        raise HTTPException(
+            status_code=409, detail="Kubernetes uygulaması veya projesi devre dışı."
+        )
+    try:
+        validate_bamboo_config(await effective_bamboo_config(db), require_enabled=True)
+        deploy = await effective_deploy_registry_config(db)
+        validate_deploy_registry_config(deploy, require_enabled=True)
+    except (BambooConfigurationError, DeployRegistryConfigurationError) as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    # The plan re-tags by name, so make sure the tag still holds the tested image.
+    try:
+        digest = await asyncio.to_thread(
+            registry_tag_digest,
+            image_ref=release.image_ref,
+            username=deploy.username,
+            password=deploy.password,
+            tls_verify=deploy.tls_verify,
+        )
+    except WorkspaceImageError as exc:
+        raise HTTPException(
+            status_code=502, detail=f"İmaj dağıtım registry'sinde doğrulanamadı: {exc}"
+        ) from exc
+    if digest != release.digest:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"{release.image_ref} registry'de bulunamadı veya test edilen imajdan farklı; "
+                "Prod'a yükseltilemez."
+            ),
+        )
+    # Conditional, so two clicks cannot queue the production plan twice.
+    claimed = await db.execute(
+        update(MlflowImageRelease)
+        .where(*promotable)
+        .values(
+            target=ReleaseTarget.RELEASE,
+            bamboo_status=BambooTriggerStatus.PENDING,
+            bamboo_error=None,
+            bamboo_result_key="",
+            bamboo_result_url="",
+        )
+        .execution_options(synchronize_session=False)
+    )
+    if claimed.rowcount != 1:
+        await db.rollback()
+        raise not_promotable
+    await append_release_event(
+        db,
+        release,
+        f"{current_user.username} yayını {RELEASE_TARGET_LABELS[ReleaseTarget.RELEASE]} hedefine "
+        f"yükseltti; aynı imaj kullanılacak ({release.digest}).",
+    )
     await db.commit()
     await db.refresh(release)
     return await _detailed_release_out(db, release)

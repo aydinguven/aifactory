@@ -35,6 +35,11 @@
 
 ## Decisions
 
+- 2026-12-21 (migration 43, not released): the Kubernetes target of the MLflow deploy modal has a **Yayın türü** choice, Release Candidate (Test) or Release (Prod), sent to Bamboo as `pkg.target=RC` / `RL`.
+  - Stored in `mlflow_image_releases.target`, so a retry or a controller restart sends the same value. Required by the API; the modal always opens on RC.
+  - Releases from before migration 43 have an empty target and are sent without `pkg.target`.
+  - The image name and the one-release-per-version rule are unchanged. A tested version goes to production with **Prod'a Yükselt** (`POST /api/mlflow/image-releases/{id}/promote`), not a second release: the same row moves from `RC` to `RL` and its Bamboo trigger is queued again. The RC build key stays in the release log. The registry digest must still match the published one.
+
 - 2026-11-12: in-app assistant and MCP endpoint (branch `feat/assistant-mcp`, migration 41, not released).
   - **One tool layer** in `app/assistant/tools.py` for both. Handlers call the route functions directly, so ownership, quota and placement checks are the existing ones. Calling a route function skips its FastAPI dependencies, so `call_tool` itself enforces administrator-only tools and write permission. A new admin tool must set `admin=True`; a new state-changing tool must set `write=True`.
   - **MCP** (`app/routes/mcp_routes.py`) is implemented by hand instead of with the `mcp` SDK: tools only, stateless, JSON responses, no SSE stream (GET answers 405). This keeps the offline bundle free of a new dependency. Checked against the official Python SDK client (2.3.0): initialize, tools/list, tools/call, ping. Authentication is a personal access token (`api_tokens`, SHA-256 only); cookies are ignored on `/mcp`.
