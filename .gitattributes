@@ -1,0 +1,2 @@
+# Fuzzer output with mixed CR, LF and CRLF: it only triggers CVE-2026-6653 byte for byte.
+containers/browser-chromium/libxml2/cve-2026-6653-poc.xml binary

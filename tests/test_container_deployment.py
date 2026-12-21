@@ -1,3 +1,4 @@
+import hashlib
 import json
 from pathlib import Path
 
@@ -411,7 +412,11 @@ def test_browser_image_rebuilds_libxml2_with_the_cve_2026_6653_fix():
     patch = (context / "libxml2" / "CVE-2026-6653.patch").read_text(encoding="utf-8")
     assert "Origin: vendor, Ubuntu libxml2 2.9.14+dfsg-1.3ubuntu3.8" in patch
     assert "+++ libxml2-2.9.14+dfsg/parser.c" in patch
-    assert (context / "libxml2" / "cve-2026-6653-poc.xml").stat().st_size > 0
+    # The reproducer has mixed line endings; a Git conversion silently disarms it.
+    poc = (context / "libxml2" / "cve-2026-6653-poc.xml").read_bytes()
+    assert hashlib.sha256(poc).hexdigest() == (
+        "748d3eb30c5ea70f33ca161cbc5787e3de08968bfd7317bedd607887c35e9d13"
+    )
     check = (context / "libxml2" / "check-poc.c").read_text(encoding="utf-8")
     assert "XML_PARSE_RECOVER" in check
 
