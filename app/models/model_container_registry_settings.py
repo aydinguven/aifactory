@@ -9,7 +9,7 @@ from app.database import Base
 class ModelContainerRegistrySettings(Base):
     """Singleton destination registry for generated model serving images."""
 
-    __tablename__ = "model_container_registry_settings"
+    __tablename__ = "t_model_container_registry_settings"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
     enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)

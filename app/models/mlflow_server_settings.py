@@ -9,7 +9,7 @@ from app.database import Base
 class MlflowServerSettings(Base):
     """Singleton admin-managed MLflow server and TLS policy."""
 
-    __tablename__ = "mlflow_server_settings"
+    __tablename__ = "t_mlflow_server_settings"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
     enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)

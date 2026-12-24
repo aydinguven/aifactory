@@ -3,10 +3,11 @@ import re
 import uuid
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
-from sqlalchemy import String, Integer, DateTime, Enum, ForeignKey, Text, UniqueConstraint
+from sqlalchemy import String, Integer, DateTime, Enum, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship, validates
 
 from app.database import Base
+from app.references import references
 
 if TYPE_CHECKING:
     from app.models.node import Node
@@ -75,18 +76,18 @@ def workspace_name_slug(name: str, *, limit: int = 32) -> str:
 
 class Workspace(Base):
     """Workspace instance deployed as a container."""
-    __tablename__ = "workspaces"
+    __tablename__ = "t_workspaces"
     __table_args__ = (
-        UniqueConstraint("node_id", "host_port", name="uq_workspaces_node_host_port"),
+        UniqueConstraint("node_id", "host_port", name="x_workspaces_node_host_port"),
         UniqueConstraint(
             "node_id",
             "accelerator_device_id",
             "accelerator_slot",
-            name="uq_workspaces_accelerator_slot",
+            name="x_workspaces_accelerator_slot",
         ),
         # Names are the owner's namespace, not the platform's: two users may
         # both keep a "MyWorkspace", one user may not.
-        UniqueConstraint("user_id", "name_key", name="uq_workspaces_user_name"),
+        UniqueConstraint("user_id", "name_key", name="x_workspaces_user_name"),
     )
 
     id: Mapped[str] = mapped_column(
@@ -100,21 +101,25 @@ class Workspace(Base):
     description: Mapped[str] = mapped_column(String(255), default="", nullable=False)
     
     # Ownership
-    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
-    owner: Mapped["User"] = relationship("User", back_populates="workspaces")
+    user_id: Mapped[int] = mapped_column(Integer, info=references("t_users", "CASCADE"), nullable=False)
+    owner: Mapped["User"] = relationship(
+        "User", primaryjoin="foreign(Workspace.user_id) == User.id", back_populates="workspaces"
+    )
 
     # Every workspace belongs to a worker. The controller has no local
     # container runtime, including in an all-in-one deployment.
     node_id: Mapped[str] = mapped_column(
-        ForeignKey("nodes.id", ondelete="RESTRICT"), nullable=False, index=True
+        String(36), info=references("t_nodes", "RESTRICT"), nullable=False, index=True
     )
-    node: Mapped["Node"] = relationship("Node", back_populates="workspaces")
+    node: Mapped["Node"] = relationship(
+        "Node", primaryjoin="foreign(Workspace.node_id) == Node.id", back_populates="workspaces"
+    )
 
     # Specifications
     template_id: Mapped[str] = mapped_column(String(50), nullable=False)  # vscode-kilo, jupyter-python, etc.
     flavor_id: Mapped[str] = mapped_column(String(50), nullable=False)    # t1.nano through t1.xlarge
     image_id: Mapped[str | None] = mapped_column(
-        ForeignKey("workspace_images.id", ondelete="RESTRICT"), nullable=True, index=True
+        String(36), info=references("t_workspace_images", "RESTRICT"), nullable=True, index=True
     )
     accelerator_device_id: Mapped[str | None] = mapped_column(
         String(160), nullable=True

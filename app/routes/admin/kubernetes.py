@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Response
-from sqlalchemy import delete, func, select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -466,11 +466,13 @@ async def delete_k8s_application(
             )
         # Only failed releases remain, and a failed release never leaves a tag
         # behind (a pushed tag is recorded as published).
-        await db.execute(
-            delete(MlflowImageRelease).where(
+        failed = await db.execute(
+            select(MlflowImageRelease).where(
                 MlflowImageRelease.application_id == application.id,
                 MlflowImageRelease.status == ImageReleaseStatus.FAILED,
             )
         )
+        for release in failed.scalars():
+            await db.delete(release)
         await db.delete(application)
     return None

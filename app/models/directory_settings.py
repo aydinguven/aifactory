@@ -9,7 +9,7 @@ from app.database import Base
 class DirectorySettings(Base):
     """Singleton configuration for the LDAP/Active Directory integration."""
 
-    __tablename__ = "directory_settings"
+    __tablename__ = "t_directory_settings"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
     enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)

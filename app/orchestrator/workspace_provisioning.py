@@ -524,7 +524,7 @@ def _is_workspace_name_conflict(exc: IntegrityError) -> bool:
     spellings are matched.
     """
     message = str(getattr(exc, "orig", exc)).lower()
-    return "uq_workspaces_user_name" in message or "name_key" in message
+    return "x_workspaces_user_name" in message or "name_key" in message
 
 
 async def available_workspace_name(

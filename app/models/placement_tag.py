@@ -17,7 +17,7 @@ class PlacementTag(Base):
     worker's reported hardware.
     """
 
-    __tablename__ = "placement_tags"
+    __tablename__ = "t_placement_tags"
 
     name: Mapped[str] = mapped_column(String(40), primary_key=True)
     kind: Mapped[str] = mapped_column(String(20), nullable=False, default=TAG_KIND_CUSTOM)

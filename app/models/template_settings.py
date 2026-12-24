@@ -13,7 +13,7 @@ class TemplateSettings(Base):
     in ``custom_templates``); access rules apply to both.
     """
 
-    __tablename__ = "template_settings"
+    __tablename__ = "t_template_settings"
 
     template_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     name: Mapped[str] = mapped_column(String(100), default="", nullable=False)

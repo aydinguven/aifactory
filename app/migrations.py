@@ -11,15 +11,34 @@ import argparse
 import asyncio
 import hashlib
 import json
+import logging
 from datetime import datetime, timezone
 
-from sqlalchemy import inspect, text
+from sqlalchemy import MetaData, inspect, text
 
 from app.config import settings
-from app.database import engine, init_db
+from app.database import (
+    Base,
+    engine,
+    ensure_download_settings_columns,
+    ensure_node_columns,
+    ensure_user_quota_columns,
+    ensure_workspace_columns,
+    init_db,
+    load_models,
+)
+from app.schema_names import (
+    INDEX_PREFIX,
+    MIGRATIONS_TABLE,
+    RENAMED_TABLES,
+    STANDARD_SCHEMA_VERSION,
+    TABLE_PREFIX,
+    bare_name,
+)
 
+logger = logging.getLogger("aifactory.migrations")
 
-CURRENT_SCHEMA_VERSION = 43
+CURRENT_SCHEMA_VERSION = 44
 # ai_config_digest of the workspaces migration 33 moved off TCMB Code.
 TCMB_CODE_MIGRATED_DIGEST = "tcmb-code-migrated"
 
@@ -30,7 +49,7 @@ class MigrationError(RuntimeError):
 
 def _rebuild_sqlite_workspaces(sync_conn) -> bool:
     """Replace a legacy SQLite workspace table with the worker-only schema."""
-    from app.models.workspace import Workspace
+    workspaces = _legacy_metadata().tables["workspaces"]
 
     inspector = inspect(sync_conn)
     columns = inspector.get_columns("workspaces")
@@ -64,12 +83,12 @@ def _rebuild_sqlite_workspaces(sync_conn) -> bool:
             sync_conn.exec_driver_sql(
                 f"DROP INDEX {preparer.quote(name)}"
             )
-    Workspace.__table__.create(sync_conn)
+    workspaces.create(sync_conn)
     old_columns = {
         column["name"] for column in legacy_inspector.get_columns(legacy)
     }
     common = [
-        column.name for column in Workspace.__table__.columns
+        column.name for column in workspaces.columns
         if column.name in old_columns
     ]
     quoted = ", ".join(preparer.quote(name) for name in common)
@@ -81,24 +100,43 @@ def _rebuild_sqlite_workspaces(sync_conn) -> bool:
     return True
 
 
-# Releases before 3.50.1 use the devcloud table name; upgrade() renames it.
-# Both names are read, so 3.49.x (which also reads both) can still roll back.
-MIGRATIONS_TABLE = "aifactory_schema_migrations"
+# Migrations 1-43 run on the table names of their time. Releases before 3.50.1
+# use the devcloud name of the version table; upgrade() renames it.
+UNPREFIXED_MIGRATIONS_TABLE = "aifactory_schema_migrations"
 LEGACY_MIGRATIONS_TABLE = "devcloud_schema_migrations"
+
+
+def _legacy_metadata() -> MetaData:
+    """The current tables under their names from before version 44.
+
+    A database that is behind first gets the tables it misses under the old
+    names, because migrations 1-43 expect them there.
+    """
+    load_models()
+    legacy = MetaData()
+    for table in Base.metadata.sorted_tables:
+        copy = table.to_metadata(legacy, name=bare_name(table.name))
+        copy.primary_key.name = None
+        for index in copy.indexes:
+            index.name = f"ix_{index.name.removeprefix(INDEX_PREFIX)}"
+        for constraint in copy.constraints:
+            if constraint.name:
+                constraint.name = f"uq_{constraint.name.removeprefix(INDEX_PREFIX)}"
+    return legacy
 
 
 async def migrations_table(conn) -> str | None:
     tables = await conn.run_sync(
         lambda sync_conn: set(inspect(sync_conn).get_table_names())
     )
-    for name in (MIGRATIONS_TABLE, LEGACY_MIGRATIONS_TABLE):
+    for name in (MIGRATIONS_TABLE, UNPREFIXED_MIGRATIONS_TABLE, LEGACY_MIGRATIONS_TABLE):
         if name in tables:
             return name
     return None
 
 
 async def _record_version(conn, version: int, name: str) -> None:
-    table = await migrations_table(conn) or MIGRATIONS_TABLE
+    table = await migrations_table(conn)
     await conn.execute(
         text(
             f"INSERT INTO {table} "
@@ -134,14 +172,14 @@ async def _expand_flavor_settings(conn) -> None:
             await conn.execute(text(f"ALTER TABLE flavor_settings ADD COLUMN {name} {definition}"))
 
 
-async def _applied_versions(conn) -> set[int]:
+async def _applied_versions(conn, default: str = UNPREFIXED_MIGRATIONS_TABLE) -> set[int]:
     table = await migrations_table(conn)
     if table is None:
-        table = MIGRATIONS_TABLE
+        table = default
         await conn.execute(
             text(
                 f"CREATE TABLE IF NOT EXISTS {table} ("
-                "version INTEGER PRIMARY KEY, "
+                f"version INTEGER CONSTRAINT {INDEX_PREFIX}{bare_name(table)}_pk PRIMARY KEY, "
                 "name VARCHAR(255) NOT NULL, "
                 "applied_at VARCHAR(64) NOT NULL)"
             )
@@ -424,6 +462,39 @@ _QUOTA_OVERRIDE_COLUMNS = {
 }
 
 
+async def _seed_default_quota(conn, table: str) -> dict:
+    """Create the editable default quota group; returns the configured defaults."""
+    defaults = {
+        "cpu_quota": float(settings.DEFAULT_USER_CPU_QUOTA),
+        "memory_mb_quota": int(settings.DEFAULT_USER_MEMORY_MB_QUOTA),
+        "disk_mb_quota": int(settings.DEFAULT_USER_DISK_MB_QUOTA),
+        "gpu_quota": int(settings.DEFAULT_USER_GPU_QUOTA),
+    }
+    existing_default = (
+        await conn.execute(
+            text(f"SELECT id FROM {table} WHERE group_key = ''")
+        )
+    ).first()
+    if existing_default is None:
+        now = datetime.now(timezone.utc)
+        await conn.execute(
+            text(
+                f"INSERT INTO {table} (group_key, display_name, "
+                "cpu_quota, memory_mb_quota, disk_mb_quota, gpu_quota, "
+                "created_at, updated_at) VALUES ('', 'Varsayılan', :cpu, :mem, "
+                ":disk, :gpu, :now, :now)"
+            ),
+            {
+                "cpu": defaults["cpu_quota"],
+                "mem": defaults["memory_mb_quota"],
+                "disk": defaults["disk_mb_quota"],
+                "gpu": defaults["gpu_quota"],
+                "now": now,
+            },
+        )
+    return defaults
+
+
 async def _add_team_quota_groups(conn) -> None:
     """Introduce override -> team group -> default quota resolution.
 
@@ -442,34 +513,7 @@ async def _add_team_quota_groups(conn) -> None:
                 text(f"ALTER TABLE users ADD COLUMN {name}_override {column_type}")
             )
 
-    defaults = {
-        "cpu_quota": float(settings.DEFAULT_USER_CPU_QUOTA),
-        "memory_mb_quota": int(settings.DEFAULT_USER_MEMORY_MB_QUOTA),
-        "disk_mb_quota": int(settings.DEFAULT_USER_DISK_MB_QUOTA),
-        "gpu_quota": int(settings.DEFAULT_USER_GPU_QUOTA),
-    }
-    existing_default = (
-        await conn.execute(
-            text("SELECT id FROM user_group_quotas WHERE group_key = ''")
-        )
-    ).first()
-    if existing_default is None:
-        now = datetime.now(timezone.utc)
-        await conn.execute(
-            text(
-                "INSERT INTO user_group_quotas (group_key, display_name, "
-                "cpu_quota, memory_mb_quota, disk_mb_quota, gpu_quota, "
-                "created_at, updated_at) VALUES ('', 'Varsayılan', :cpu, :mem, "
-                ":disk, :gpu, :now, :now)"
-            ),
-            {
-                "cpu": defaults["cpu_quota"],
-                "mem": defaults["memory_mb_quota"],
-                "disk": defaults["disk_mb_quota"],
-                "gpu": defaults["gpu_quota"],
-                "now": now,
-            },
-        )
+    defaults = await _seed_default_quota(conn, "user_group_quotas")
 
     legacy = [name for name in _QUOTA_OVERRIDE_COLUMNS if name in user_columns]
     for name in legacy:
@@ -709,7 +753,7 @@ async def _add_directory_sync_fields(conn) -> None:
 async def _rename_migrations_table(conn) -> None:
     if await migrations_table(conn) == LEGACY_MIGRATIONS_TABLE:
         await conn.execute(
-            text(f"ALTER TABLE {LEGACY_MIGRATIONS_TABLE} RENAME TO {MIGRATIONS_TABLE}")
+            text(f"ALTER TABLE {LEGACY_MIGRATIONS_TABLE} RENAME TO {UNPREFIXED_MIGRATIONS_TABLE}")
         )
 
 
@@ -1023,81 +1067,6 @@ async def _add_mlflow_deployment_columns(conn) -> None:
     )
 
 
-async def _enforce_mlflow_image_references(conn) -> None:
-    """Enforce image pin integrity on upgraded SQLite and PostgreSQL schemas."""
-    if conn.dialect.name == "sqlite":
-        await conn.execute(
-            text(
-                "CREATE TRIGGER IF NOT EXISTS fk_workspaces_image_insert "
-                "BEFORE INSERT ON workspaces WHEN NEW.image_id IS NOT NULL "
-                "AND NOT EXISTS (SELECT 1 FROM workspace_images WHERE id = NEW.image_id) "
-                "BEGIN SELECT RAISE(ABORT, 'workspace image foreign key violation'); END"
-            )
-        )
-        await conn.execute(
-            text(
-                "CREATE TRIGGER IF NOT EXISTS fk_workspaces_image_update "
-                "BEFORE UPDATE OF image_id ON workspaces WHEN NEW.image_id IS NOT NULL "
-                "AND NOT EXISTS (SELECT 1 FROM workspace_images WHERE id = NEW.image_id) "
-                "BEGIN SELECT RAISE(ABORT, 'workspace image foreign key violation'); END"
-            )
-        )
-        await conn.execute(
-            text(
-                "CREATE TRIGGER IF NOT EXISTS fk_workspace_images_delete_restrict "
-                "BEFORE DELETE ON workspace_images WHEN EXISTS "
-                "(SELECT 1 FROM workspaces WHERE image_id = OLD.id) "
-                "BEGIN SELECT RAISE(ABORT, 'workspace image is pinned'); END"
-            )
-        )
-        await conn.execute(
-            text(
-                "CREATE TRIGGER IF NOT EXISTS fk_workspace_images_owner_insert "
-                "BEFORE INSERT ON workspace_images WHEN NEW.owner_user_id IS NOT NULL "
-                "AND NOT EXISTS (SELECT 1 FROM users WHERE id = NEW.owner_user_id) "
-                "BEGIN SELECT RAISE(ABORT, 'workspace image owner foreign key violation'); END"
-            )
-        )
-        await conn.execute(
-            text(
-                "CREATE TRIGGER IF NOT EXISTS fk_workspace_images_owner_update "
-                "BEFORE UPDATE OF owner_user_id ON workspace_images "
-                "WHEN NEW.owner_user_id IS NOT NULL "
-                "AND NOT EXISTS (SELECT 1 FROM users WHERE id = NEW.owner_user_id) "
-                "BEGIN SELECT RAISE(ABORT, 'workspace image owner foreign key violation'); END"
-            )
-        )
-        return
-    if conn.dialect.name == "postgresql":
-        foreign_keys = await conn.run_sync(
-            lambda sync_conn: {
-                tuple(item.get("constrained_columns") or ())
-                for item in inspect(sync_conn).get_foreign_keys("workspaces")
-            }
-        )
-        if ("image_id",) not in foreign_keys:
-            await conn.execute(
-                text(
-                    "ALTER TABLE workspaces ADD CONSTRAINT fk_workspaces_image_id "
-                    "FOREIGN KEY (image_id) REFERENCES workspace_images(id) ON DELETE RESTRICT"
-                )
-            )
-        image_foreign_keys = await conn.run_sync(
-            lambda sync_conn: {
-                tuple(item.get("constrained_columns") or ())
-                for item in inspect(sync_conn).get_foreign_keys("workspace_images")
-            }
-        )
-        if ("owner_user_id",) not in image_foreign_keys:
-            await conn.execute(
-                text(
-                    "ALTER TABLE workspace_images ADD CONSTRAINT "
-                    "fk_workspace_images_owner_user_id FOREIGN KEY (owner_user_id) "
-                    "REFERENCES users(id) ON DELETE CASCADE"
-                )
-            )
-
-
 async def _add_image_release_target(conn) -> None:
     """Test (RC) or production (RL) choice; existing releases keep an empty target."""
     existing = await conn.run_sync(
@@ -1160,10 +1129,169 @@ async def _add_jupyter_ai_ca_bundle(conn) -> None:
         )
 
 
+def _model_index_names(table) -> dict[tuple[str, ...], str]:
+    """Standard index name per column list, for one model table."""
+    names = {tuple(c.name for c in index.columns): index.name for index in table.indexes}
+    for constraint in table.constraints:
+        if constraint.name:
+            names[tuple(c.name for c in constraint.columns)] = constraint.name
+    return names
+
+
+def _standard_index_name(table: str, columns, known: dict, *, primary: bool) -> str:
+    """Name for an existing index, also one that no model declares."""
+    if primary:
+        return f"{INDEX_PREFIX}{bare_name(table)}_pk"
+    name = known.get(tuple(columns))
+    return str(name or f"{INDEX_PREFIX}{bare_name(table)}_{'_'.join(filter(None, columns))}")[:63]
+
+
+def _rename_postgresql_schema(sync_conn) -> None:
+    quote = sync_conn.dialect.identifier_preparer.quote
+
+    def run(statement: str) -> None:
+        sync_conn.exec_driver_sql(statement)
+
+    existing = set(inspect(sync_conn).get_table_names())
+    for name in RENAMED_TABLES:
+        if name in existing:
+            run(f"ALTER TABLE {quote(name)} RENAME TO {quote(TABLE_PREFIX + name)}")
+
+    inspector = inspect(sync_conn)
+    tables = [name for name in inspector.get_table_names() if name.startswith(TABLE_PREFIX)]
+    for table in tables:
+        for foreign_key in inspector.get_foreign_keys(table):
+            run(f"ALTER TABLE {quote(table)} DROP CONSTRAINT {quote(foreign_key['name'])}")
+
+    for table in tables:
+        model = Base.metadata.tables.get(table)
+        known = _model_index_names(model) if model is not None else {}
+        constraints = inspector.get_unique_constraints(table)
+        primary_key = inspector.get_pk_constraint(table)
+        # Constraint indexes first: they win when a plain index repeats them.
+        current = [(primary_key["name"], primary_key["constrained_columns"], True, True)]
+        current += [(item["name"], item["column_names"], False, True) for item in constraints]
+        # Then x_ names: a release up to 3.59.1 that ran in between adds its own
+        # copy of an index that already has its new name.
+        current += sorted(
+            (
+                (item["name"], item["column_names"], False, False)
+                for item in inspector.get_indexes(table)
+                if not item.get("duplicates_constraint")
+            ),
+            key=lambda item: not item[0].startswith(INDEX_PREFIX),
+        )
+        taken: dict[str, bool] = {}
+        for name, columns, primary, backs_constraint in current:
+            if not name:
+                continue
+            target = _standard_index_name(table, columns, known, primary=primary)
+            if target in taken:
+                if not backs_constraint:
+                    run(f"DROP INDEX {quote(name)}")
+                    continue
+                target = f"{target[:60]}_{len(taken)}"
+            taken[target] = True
+            if name != target:
+                run(f"ALTER INDEX {quote(name)} RENAME TO {quote(target)}")
+        for index in model.indexes if model is not None else ():
+            if index.name not in taken:
+                index.create(sync_conn)
+        sequence = (
+            sync_conn.execute(
+                text("SELECT pg_get_serial_sequence(:table, 'id')"), {"table": table}
+            ).scalar_one_or_none()
+            if any(column["name"] == "id" for column in inspector.get_columns(table))
+            else None
+        )
+        if sequence and sequence.split(".")[-1].strip('"') != f"{table}_id_seq":
+            run(f"ALTER SEQUENCE {sequence} RENAME TO {quote(f'{table}_id_seq')}")
+
+
+def _rebuild_sqlite_schema(sync_conn) -> None:
+    """SQLite cannot drop a foreign key, so every table is copied over."""
+    quote = sync_conn.dialect.identifier_preparer.quote
+    inspector = inspect(sync_conn)
+    existing = set(inspector.get_table_names())
+    old_tables = [name for name in RENAMED_TABLES if name in existing]
+    for name in old_tables:
+        table = TABLE_PREFIX + name
+        # Index names are shared by the whole database.
+        for index in inspector.get_indexes(name):
+            sync_conn.exec_driver_sql(f"DROP INDEX {quote(index['name'])}")
+        if name == UNPREFIXED_MIGRATIONS_TABLE:
+            sync_conn.exec_driver_sql(
+                f"CREATE TABLE {table} (version INTEGER "
+                f"CONSTRAINT {INDEX_PREFIX}{name}_pk PRIMARY KEY, "
+                "name VARCHAR(255) NOT NULL, applied_at VARCHAR(64) NOT NULL)"
+            )
+            columns = ["version", "name", "applied_at"]
+        else:
+            model = Base.metadata.tables[table]
+            model.create(sync_conn)
+            stored = {column["name"] for column in inspector.get_columns(name)}
+            columns = [column.name for column in model.columns if column.name in stored]
+        names = ", ".join(quote(column) for column in columns)
+        sync_conn.exec_driver_sql(
+            f"INSERT INTO {quote(table)} ({names}) SELECT {names} FROM {quote(name)}"
+        )
+    # Triggers go with their table.
+    for name in old_tables:
+        sync_conn.exec_driver_sql(f"DROP TABLE {quote(name)}")
+
+
+def _apply_database_standard(sync_conn) -> None:
+    """t_ tables, x_ indexes, no foreign keys and no triggers (version 44)."""
+    if sync_conn.dialect.name == "postgresql":
+        _rename_postgresql_schema(sync_conn)
+    else:
+        _rebuild_sqlite_schema(sync_conn)
+    inspector = inspect(sync_conn)
+    problems = [
+        f"{table}: foreign key on {', '.join(key['constrained_columns'])}"
+        for table in inspector.get_table_names()
+        if table.startswith(TABLE_PREFIX)
+        for key in inspector.get_foreign_keys(table)
+    ]
+    if problems:
+        raise MigrationError("Foreign keys remain: " + "; ".join(problems))
+
+
 async def upgrade() -> None:
-    # The legacy initializer remains the compatibility migration for all
-    # pre-versioned installations.
+    async with engine.connect() as conn:
+        tables = set(await conn.run_sync(lambda sync: inspect(sync).get_table_names()))
+    unprefixed = tables & {*RENAMED_TABLES, LEGACY_MIGRATIONS_TABLE}
+    if any(TABLE_PREFIX + name in tables for name in RENAMED_TABLES):
+        if unprefixed:
+            # A release up to 3.59.1 started on this database and created
+            # empty tables under the old names.
+            logger.warning(
+                "Ignoring tables left by an older release: %s", ", ".join(sorted(unprefixed))
+            )
+    elif unprefixed:
+        await _upgrade_unprefixed_schema()
+    # Creates everything on an empty database and tables added since.
     await init_db()
+    async with engine.begin() as conn:
+        applied = await _applied_versions(conn, MIGRATIONS_TABLE)
+        if not applied:
+            await _seed_default_quota(conn, "t_user_group_quotas")
+        if STANDARD_SCHEMA_VERSION not in applied:
+            await _record_version(
+                conn, STANDARD_SCHEMA_VERSION, "corporate database naming, no foreign keys"
+            )
+        # Later migrations go here and use the t_ names.
+
+
+async def _upgrade_unprefixed_schema() -> None:
+    """Bring a database from before 3.60.0 to version 43, then rename it."""
+    legacy = _legacy_metadata()
+    async with engine.begin() as conn:
+        await conn.run_sync(legacy.create_all)
+        await ensure_user_quota_columns(conn)
+        await ensure_workspace_columns(conn)
+        await ensure_download_settings_columns(conn)
+        await ensure_node_columns(conn)
     async with engine.begin() as conn:
         await _rename_migrations_table(conn)
         applied = await _applied_versions(conn)
@@ -1223,7 +1351,7 @@ async def upgrade() -> None:
             await _add_mlflow_deployment_columns(conn)
             await _record_version(conn, 18, "MLflow deployment quota reservations")
         if 19 not in applied:
-            await _enforce_mlflow_image_references(conn)
+            # Was a foreign key (triggers on SQLite); app.references does it now.
             await _record_version(conn, 19, "enforce MLflow image pin references")
         if 20 not in applied:
             # init_db creates the portable encrypted registry singleton table.
@@ -1304,6 +1432,11 @@ async def upgrade() -> None:
         if 43 not in applied:
             await _add_image_release_target(conn)
             await _record_version(conn, 43, "test/prod target of Kubernetes image releases")
+        # Same transaction: a failure leaves the old names in place.
+        await conn.run_sync(_apply_database_standard)
+        await _record_version(
+            conn, STANDARD_SCHEMA_VERSION, "corporate database naming, no foreign keys"
+        )
 
 
 async def current_version() -> int:
@@ -1326,13 +1459,28 @@ async def require_current() -> None:
         )
 
 
+async def _orphans() -> dict[str, int]:
+    from app.references import orphans
+
+    async with engine.connect() as conn:
+        return await conn.run_sync(orphans)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m app.migrations")
-    parser.add_argument("command", choices=["upgrade", "current", "check"])
+    parser.add_argument("command", choices=["upgrade", "current", "check", "references"])
     args = parser.parse_args(argv)
     if args.command == "upgrade":
         asyncio.run(upgrade())
         return 0
+    if args.command == "references":
+        # Nothing in the database stops hand-written SQL from breaking these.
+        found = asyncio.run(_orphans())
+        for reference, count in found.items():
+            print(f"{reference}: {count} row(s) point to a missing row")
+        if not found:
+            print("all references are valid")
+        return 1 if found else 0
     version = asyncio.run(current_version())
     if args.command == "current":
         print(version)

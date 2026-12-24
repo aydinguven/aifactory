@@ -9,7 +9,7 @@ from app.database import Base
 class FlavorSettings(Base):
     """Admin-managed built-in overrides and custom resource flavors."""
 
-    __tablename__ = "flavor_settings"
+    __tablename__ = "t_flavor_settings"
 
     flavor_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)

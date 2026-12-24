@@ -18,7 +18,7 @@ class UserRole(str, enum.Enum):
 
 class User(Base):
     """User account model."""
-    __tablename__ = "users"
+    __tablename__ = "t_users"
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     username: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
@@ -92,7 +92,10 @@ class User(Base):
 
     # Relationships
     workspaces: Mapped[List["Workspace"]] = relationship(
-        "Workspace", back_populates="owner", cascade="all, delete-orphan"
+        "Workspace",
+        primaryjoin="foreign(Workspace.user_id) == User.id",
+        back_populates="owner",
+        cascade="all, delete-orphan",
     )
 
     def __repr__(self) -> str:

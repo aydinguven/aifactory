@@ -15,7 +15,7 @@ class Skill(Base):
     container is created or recreated.
     """
 
-    __tablename__ = "skills"
+    __tablename__ = "t_skills"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     name: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)

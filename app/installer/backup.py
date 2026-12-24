@@ -17,6 +17,7 @@ from app.installer.layout import CURRENT, LEGACY, Layout
 from app.installer.models import ControllerRuntime, DatabaseMode, InstallConfig
 from app.installer.platform import CommandRunner, InstallerError
 from app.installer.release import _extract_tar
+from app.schema_names import drop_script
 
 
 BACKUP_FORMAT = 2
@@ -70,6 +71,47 @@ def _postgres_cli_connection(database_url: str) -> tuple[str, dict[str, str]]:
     )
     environment = {"PGPASSWORD": password} if password else {}
     return cli_url, environment
+
+
+def run_database_sql(
+    script: str, *, config: InstallConfig, host_path, runner: CommandRunner
+) -> str:
+    """Run SQL on the controller database from the host; returns its output."""
+    if config.database_mode == DatabaseMode.SQLITE:
+        connection = sqlite3.connect(
+            host_path(_sqlite_path(config.effective_database_url()))
+        )
+        try:
+            if script.lstrip().upper().startswith("SELECT"):
+                return "\n".join(str(row[0]) for row in connection.execute(script))
+            connection.executescript(script)
+            return ""
+        finally:
+            connection.close()
+    psql = ["psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-At"]
+    environment = None
+    if (
+        config.controller_runtime == ControllerRuntime.CONTAINER
+        and config.database_mode == DatabaseMode.BUNDLED_POSTGRESQL
+    ):
+        command = [
+            "podman", "exec", CURRENT.postgresql_container,
+            *psql, "-d", CURRENT.database, "-c", script,
+        ]
+    else:
+        env_file = host_path(f"{CURRENT.etc_dir}/controller.env")
+        database_url = config.effective_database_url()
+        for raw in env_file.read_text(encoding="utf-8").splitlines():
+            if raw.startswith("DATABASE_URL="):
+                database_url = raw.split("=", 1)[1].strip().strip('"')
+        cli_url, environment = _postgres_cli_connection(database_url)
+        command = [*psql, "-d", cli_url, "-c", script]
+    result = runner.run(command, capture_output=True, check=False, env=environment)
+    if result.returncode != 0:
+        raise InstallerError(
+            "Database command failed: " + (result.stderr or result.stdout or "").strip()[-500:]
+        )
+    return (result.stdout or "").strip()
 
 
 def create_backup(
@@ -350,6 +392,11 @@ def restore_backup(
             if not database_url:
                 raise InstallerError("Restored PostgreSQL URL is missing")
             dump = payload / "database" / f"{archive_layout.database}.pgdump"
+            # The archive may be from before the t_ table names (3.60.0) or the
+            # other way round; --clean alone would leave the current tables.
+            run_database_sql(
+                drop_script(), config=config, host_path=host_path, runner=runner
+            )
             if (
                 config.controller_runtime == ControllerRuntime.CONTAINER
                 and config.database_mode == DatabaseMode.BUNDLED_POSTGRESQL
@@ -385,8 +432,12 @@ def restore_backup(
                             "--clean",
                             "--if-exists",
                             "--no-owner",
+                            # psql in the container is the superuser; without
+                            # this the application could not read its tables.
+                            "--role",
+                            CURRENT.database,
                             "--dbname",
-                            "aifactory",
+                            CURRENT.database,
                             container_dump,
                         ]
                     )

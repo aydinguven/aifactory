@@ -1,9 +1,10 @@
 from datetime import datetime, timezone
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import DateTime, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base
+from app.references import references
 
 
 class GenAiAccount(Base):
@@ -16,11 +17,11 @@ class GenAiAccount(Base):
     bound to, so a tier change can be detected.
     """
 
-    __tablename__ = "genai_accounts"
+    __tablename__ = "t_genai_accounts"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     user_id: Mapped[int] = mapped_column(
-        ForeignKey("users.id", ondelete="CASCADE"),
+        Integer, info=references("t_users", "CASCADE"),
         unique=True,
         index=True,
         nullable=False,

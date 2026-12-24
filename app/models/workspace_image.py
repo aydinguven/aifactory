@@ -1,16 +1,17 @@
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, String
+from sqlalchemy import BigInteger, Boolean, DateTime, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base
+from app.references import references
 
 
 class WorkspaceImage(Base):
     """A controller-managed workspace image archive distributed to workers."""
 
-    __tablename__ = "workspace_images"
+    __tablename__ = "t_workspace_images"
 
     id: Mapped[str] = mapped_column(
         String(36), primary_key=True, default=lambda: str(uuid.uuid4())
@@ -20,7 +21,7 @@ class WorkspaceImage(Base):
         String(32), default="template", server_default="template", index=True, nullable=False
     )
     owner_user_id: Mapped[int | None] = mapped_column(
-        ForeignKey("users.id", ondelete="CASCADE"), nullable=True, index=True
+        Integer, info=references("t_users", "CASCADE"), nullable=True, index=True
     )
     display_name: Mapped[str] = mapped_column(String(160), nullable=False)
     image_ref: Mapped[str] = mapped_column(String(512), nullable=False)

@@ -7,7 +7,7 @@ from app.database import Base
 
 class CustomTemplate(Base):
     """Admin-defined or user-snapshotted custom workspace template."""
-    __tablename__ = "custom_templates"
+    __tablename__ = "t_custom_templates"
 
     id: Mapped[str] = mapped_column(String(50), primary_key=True)  # e.g. custom-pytorch, custom-rust
     name: Mapped[str] = mapped_column(String(100), nullable=False)

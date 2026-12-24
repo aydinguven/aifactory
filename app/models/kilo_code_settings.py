@@ -13,7 +13,7 @@ class KiloCodeSettings(Base):
     (``jupyter_ai_settings``); this table only holds what Kilo Code adds.
     """
 
-    __tablename__ = "kilo_code_settings"
+    __tablename__ = "t_kilo_code_settings"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
     enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)

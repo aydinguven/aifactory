@@ -704,17 +704,8 @@ async def admin_page(
             nodes_res = await db.execute(select(Node).order_by(Node.name))
             nodes = nodes_res.scalars().all()
         except Exception as exc:
-            logger.warning("Error fetching nodes for admin workers view: %s. Attempting schema ensure...", exc)
-            try:
-                from app.database import ensure_node_columns
-                # Run dynamic migration via connection
-                conn = await db.connection()
-                await ensure_node_columns(conn)
-                nodes_res = await db.execute(select(Node).order_by(Node.name))
-                nodes = nodes_res.scalars().all()
-            except Exception as retry_exc:
-                logger.error("Failed to recover nodes query: %s", retry_exc)
-                nodes = []
+            logger.error("Error fetching nodes for admin workers view: %s", exc)
+            nodes = []
 
         context["nodes"] = nodes
         tag_catalog = await load_tag_catalog(db)

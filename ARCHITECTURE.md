@@ -92,6 +92,15 @@ removes access to the workspaces and local storage on that worker.
 
 The application uses explicit, versioned migrations. Managed installations run
 migrations before service startup and disable schema mutation in Uvicorn.
+
+The schema follows the corporate database standard: table names start with
+`t_`, index names with `x_`, and the database holds no foreign keys, functions,
+procedures or triggers. `app/references.py` enforces the references in code, in
+the same transaction as the change: a referenced row must exist and is locked,
+and deleting a row cascades, clears the reference or is refused. SQL written by
+hand is not covered; `python -m app.migrations references` lists the rows it
+left pointing to nothing.
+
 Legacy workspaces without a worker can be migrated automatically only when
 there is exactly one unambiguous target worker.
 

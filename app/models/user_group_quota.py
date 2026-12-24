@@ -17,7 +17,7 @@ class UserGroupQuota(Base):
     team budget. A NULL field inherits the default group's value.
     """
 
-    __tablename__ = "user_group_quotas"
+    __tablename__ = "t_user_group_quotas"
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     group_key: Mapped[str] = mapped_column(

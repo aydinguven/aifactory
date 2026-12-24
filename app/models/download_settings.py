@@ -8,7 +8,7 @@ from app.database import Base
 class DownloadSettings(Base):
     """Singleton settings for public offline downloads and worker bootstrap."""
 
-    __tablename__ = "download_settings"
+    __tablename__ = "t_download_settings"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
     public_base_url: Mapped[str] = mapped_column(

@@ -279,19 +279,14 @@ async def test_tour_capabilities_follow_user_context(client, db_session):
 
 @pytest.mark.asyncio
 async def test_onboarding_tables_are_registered_with_user_cascade(db_session):
+    from app.references import all_references
+
     connection = await db_session.connection()
     tables = await connection.run_sync(lambda conn: set(inspect(conn).get_table_names()))
-    foreign_keys = await connection.run_sync(
-        lambda conn: inspect(conn).get_foreign_keys("onboarding_progress")
-    )
 
-    assert {"onboarding_settings", "onboarding_progress"} <= tables
-    user_fk = next(
-        item for item in foreign_keys if item["constrained_columns"] == ["user_id"]
-    )
-    assert user_fk["referred_table"] == "users"
-    assert user_fk["options"].get("ondelete") == "CASCADE"
-
+    assert {"t_onboarding_settings", "t_onboarding_progress"} <= tables
+    rule = next(ref for ref in all_references() if ref.child.name == "t_onboarding_progress")
+    assert (rule.column.name, rule.parent.name, rule.on_delete) == ("user_id", "t_users", "CASCADE")
 
 
 @pytest.mark.asyncio

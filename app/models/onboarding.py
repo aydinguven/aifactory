@@ -1,15 +1,16 @@
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import Boolean, DateTime, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base
+from app.references import references
 
 
 class OnboardingSettings(Base):
     """Singleton policy controlling the versioned onboarding tour."""
 
-    __tablename__ = "onboarding_settings"
+    __tablename__ = "t_onboarding_settings"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
     enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
@@ -30,10 +31,10 @@ class OnboardingSettings(Base):
 class OnboardingProgress(Base):
     """Current versioned tour state for one user."""
 
-    __tablename__ = "onboarding_progress"
+    __tablename__ = "t_onboarding_progress"
 
     user_id: Mapped[int] = mapped_column(
-        ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+        Integer, info=references("t_users", "CASCADE"), primary_key=True, autoincrement=False
     )
     tour_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     status: Mapped[str] = mapped_column(

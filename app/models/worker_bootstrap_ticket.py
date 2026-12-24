@@ -10,7 +10,7 @@ from app.database import Base
 class WorkerBootstrapTicket(Base):
     """Short-lived, single-use authority to enroll one worker."""
 
-    __tablename__ = "worker_bootstrap_tickets"
+    __tablename__ = "t_worker_bootstrap_tickets"
 
     id: Mapped[str] = mapped_column(
         String(36), primary_key=True, default=lambda: str(uuid.uuid4())

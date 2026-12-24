@@ -22,7 +22,7 @@ class NodeStatus(str, enum.Enum):
 class Node(Base):
     """A worker host that runs workspace containers."""
 
-    __tablename__ = "nodes"
+    __tablename__ = "t_nodes"
 
     id: Mapped[str] = mapped_column(
         String(36), primary_key=True, default=lambda: str(uuid.uuid4())
@@ -72,7 +72,9 @@ class Node(Base):
         nullable=False,
     )
 
-    workspaces: Mapped[list["Workspace"]] = relationship("Workspace", back_populates="node")
+    workspaces: Mapped[list["Workspace"]] = relationship(
+        "Workspace", primaryjoin="foreign(Workspace.node_id) == Node.id", back_populates="node"
+    )
 
     @property
     def tags(self) -> list[str]:

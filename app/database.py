@@ -1,10 +1,11 @@
 from typing import AsyncGenerator
-from sqlalchemy import event, inspect, text
+from sqlalchemy import MetaData, inspect, text
 from sqlalchemy.exc import OperationalError, ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine, async_sessionmaker
 from sqlalchemy.orm import DeclarativeBase
 
 from app.config import settings
+from app.schema_names import INDEX_PREFIX, bare_name
 
 # Create async engine
 engine = create_async_engine(
@@ -16,14 +17,6 @@ engine = create_async_engine(
     connect_args={"check_same_thread": False} if "sqlite" in settings.DATABASE_URL else {},
 )
 
-
-if "sqlite" in settings.DATABASE_URL:
-    @event.listens_for(engine.sync_engine, "connect")
-    def _enable_sqlite_foreign_keys(dbapi_connection, _connection_record):
-        cursor = dbapi_connection.cursor()
-        cursor.execute("PRAGMA foreign_keys=ON")
-        cursor.close()
-
 # Async session factory
 AsyncSessionLocal = async_sessionmaker(
     bind=engine,
@@ -34,9 +27,25 @@ AsyncSessionLocal = async_sessionmaker(
 )
 
 
+def _bare_table(_constraint, table) -> str:
+    return bare_name(table.name)
+
+
 class Base(DeclarativeBase):
-    """Base class for all SQLAlchemy models."""
-    pass
+    """Base class for all SQLAlchemy models.
+
+    Table names start with ``t_`` and index names, including those behind
+    primary keys and unique constraints, with ``x_`` (app/schema_names.py).
+    """
+
+    metadata = MetaData(
+        naming_convention={
+            "bare_table": _bare_table,
+            "ix": f"{INDEX_PREFIX}%(bare_table)s_%(column_0_N_name)s",
+            "uq": f"{INDEX_PREFIX}%(bare_table)s_%(column_0_N_name)s",
+            "pk": f"{INDEX_PREFIX}%(bare_table)s_pk",
+        }
+    )
 
 
 async def get_db() -> AsyncGenerator[AsyncSession, None]:
@@ -303,9 +312,8 @@ async def ensure_node_columns(conn) -> None:
                 pass
 
 
-async def init_db() -> None:
-    """Initialize database schemas and create tables."""
-    # Ensure models are imported so Base has metadata
+def load_models() -> None:
+    """Import every model, so that Base.metadata is complete."""
     from app.models.workspace_share import WorkspaceShare  # noqa: F401
     from app.models.session_settings import SessionSettings  # noqa: F401
     from app.models.onboarding import (  # noqa: F401
@@ -350,9 +358,13 @@ async def init_db() -> None:
     from app.models.skill import Skill  # noqa: F401
     from app.models.logging_settings import LoggingSettings  # noqa: F401
 
+
+async def init_db() -> None:
+    """Create the missing tables of the current schema."""
+    load_models()
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
-        await ensure_user_quota_columns(conn)
-        await ensure_workspace_columns(conn)
-        await ensure_download_settings_columns(conn)
-        await ensure_node_columns(conn)
+
+
+# Registers the session events that replace foreign keys.
+from app import references as _references  # noqa: E402,F401

@@ -2,10 +2,11 @@ import enum
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, DateTime, Enum, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, DateTime, Enum, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base
+from app.references import references
 
 
 class MlflowModelBuildStatus(str, enum.Enum):
@@ -33,13 +34,13 @@ class MlflowDeploymentStatus(str, enum.Enum):
 class MlflowModelBuild(Base):
     """One immutable serving-image build for a user-visible model version."""
 
-    __tablename__ = "mlflow_model_builds"
+    __tablename__ = "t_mlflow_model_builds"
 
     id: Mapped[str] = mapped_column(
         String(36), primary_key=True, default=lambda: str(uuid.uuid4())
     )
     user_id: Mapped[int] = mapped_column(
-        ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+        Integer, info=references("t_users", "CASCADE"), nullable=False, index=True
     )
     model_name: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
     model_version: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -50,7 +51,7 @@ class MlflowModelBuild(Base):
         String(32), default="mlflow-v1", server_default="mlflow-v1", nullable=False
     )
     workspace_image_id: Mapped[str | None] = mapped_column(
-        ForeignKey("workspace_images.id", ondelete="SET NULL"), nullable=True, index=True
+        String(36), info=references("t_workspace_images", "SET NULL"), nullable=True, index=True
     )
     status: Mapped[MlflowModelBuildStatus] = mapped_column(
         Enum(MlflowModelBuildStatus),
@@ -77,19 +78,19 @@ class MlflowModelBuild(Base):
 class MlflowDeployment(Base):
     """A user-owned model service backed by a managed workspace."""
 
-    __tablename__ = "mlflow_deployments"
+    __tablename__ = "t_mlflow_deployments"
 
     id: Mapped[str] = mapped_column(
         String(36), primary_key=True, default=lambda: str(uuid.uuid4())
     )
     user_id: Mapped[int] = mapped_column(
-        ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+        Integer, info=references("t_users", "CASCADE"), nullable=False, index=True
     )
     build_id: Mapped[str | None] = mapped_column(
-        ForeignKey("mlflow_model_builds.id", ondelete="SET NULL"), nullable=True, index=True
+        String(36), info=references("t_mlflow_model_builds", "SET NULL"), nullable=True, index=True
     )
     workspace_id: Mapped[str | None] = mapped_column(
-        ForeignKey("workspaces.id", ondelete="SET NULL"), nullable=True, unique=True
+        String(36), info=references("t_workspaces", "SET NULL"), nullable=True, unique=True
     )
     name: Mapped[str] = mapped_column(String(100), nullable=False)
     model_name: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
@@ -129,14 +130,14 @@ class MlflowDeployment(Base):
 class MlflowDeploymentEvent(Base):
     """Ordered, durable progress entry for a deployment."""
 
-    __tablename__ = "mlflow_deployment_events"
+    __tablename__ = "t_mlflow_deployment_events"
     __table_args__ = (
-        UniqueConstraint("deployment_id", "sequence", name="uq_mlflow_deployment_event_sequence"),
+        UniqueConstraint("deployment_id", "sequence", name="x_mlflow_deployment_event_sequence"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     deployment_id: Mapped[str] = mapped_column(
-        ForeignKey("mlflow_deployments.id", ondelete="CASCADE"), nullable=False, index=True
+        String(36), info=references("t_mlflow_deployments", "CASCADE"), nullable=False, index=True
     )
     sequence: Mapped[int] = mapped_column(Integer, nullable=False)
     level: Mapped[str] = mapped_column(String(16), default="info", nullable=False)

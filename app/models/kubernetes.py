@@ -3,10 +3,11 @@
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, DateTime, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base
+from app.references import references
 
 
 def _now() -> datetime:
@@ -46,7 +47,7 @@ class BambooTriggerStatus:
 class K8sProject(Base):
     """An RFS project: one Kubernetes namespace with one or more ML services."""
 
-    __tablename__ = "k8s_projects"
+    __tablename__ = "t_k8s_projects"
 
     id: Mapped[str] = mapped_column(
         String(36), primary_key=True, default=lambda: str(uuid.uuid4())
@@ -67,16 +68,16 @@ class K8sProject(Base):
 class K8sApplication(Base):
     """One ML service (container) of a project, bound to one MLflow model."""
 
-    __tablename__ = "k8s_applications"
+    __tablename__ = "t_k8s_applications"
     __table_args__ = (
-        UniqueConstraint("project_id", "app_name", name="uq_k8s_application_name"),
+        UniqueConstraint("project_id", "app_name", name="x_k8s_application_name"),
     )
 
     id: Mapped[str] = mapped_column(
         String(36), primary_key=True, default=lambda: str(uuid.uuid4())
     )
     project_id: Mapped[str] = mapped_column(
-        ForeignKey("k8s_projects.id", ondelete="RESTRICT"), nullable=False, index=True
+        String(36), info=references("t_k8s_projects", "RESTRICT"), nullable=False, index=True
     )
     app_name: Mapped[str] = mapped_column(String(100), nullable=False)
     mlflow_model_name: Mapped[str] = mapped_column(
@@ -96,19 +97,19 @@ class K8sApplication(Base):
 class MlflowImageRelease(Base):
     """One MLflow model version published to the deploy registry as X.Y.Z."""
 
-    __tablename__ = "mlflow_image_releases"
+    __tablename__ = "t_mlflow_image_releases"
 
     id: Mapped[str] = mapped_column(
         String(36), primary_key=True, default=lambda: str(uuid.uuid4())
     )
     user_id: Mapped[int] = mapped_column(
-        ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+        Integer, info=references("t_users", "CASCADE"), nullable=False, index=True
     )
     application_id: Mapped[str] = mapped_column(
-        ForeignKey("k8s_applications.id", ondelete="RESTRICT"), nullable=False, index=True
+        String(36), info=references("t_k8s_applications", "RESTRICT"), nullable=False, index=True
     )
     build_id: Mapped[str | None] = mapped_column(
-        ForeignKey("mlflow_model_builds.id", ondelete="SET NULL"), nullable=True, index=True
+        String(36), info=references("t_mlflow_model_builds", "SET NULL"), nullable=True, index=True
     )
     model_name: Mapped[str] = mapped_column(String(255), nullable=False)
     model_version: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -154,14 +155,14 @@ class MlflowImageRelease(Base):
 class MlflowImageReleaseEvent(Base):
     """Ordered, durable progress entry for an image release."""
 
-    __tablename__ = "mlflow_image_release_events"
+    __tablename__ = "t_mlflow_image_release_events"
     __table_args__ = (
-        UniqueConstraint("release_id", "sequence", name="uq_mlflow_image_release_event_sequence"),
+        UniqueConstraint("release_id", "sequence", name="x_mlflow_image_release_event_sequence"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     release_id: Mapped[str] = mapped_column(
-        ForeignKey("mlflow_image_releases.id", ondelete="CASCADE"), nullable=False, index=True
+        String(36), info=references("t_mlflow_image_releases", "CASCADE"), nullable=False, index=True
     )
     sequence: Mapped[int] = mapped_column(Integer, nullable=False)
     level: Mapped[str] = mapped_column(String(16), default="info", nullable=False)

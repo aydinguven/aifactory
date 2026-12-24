@@ -233,6 +233,7 @@ def _json_object(value: str | None) -> dict:
 
 async def check_database(db: AsyncSession) -> Component:
     from app.migrations import CURRENT_SCHEMA_VERSION
+    from app.schema_names import MIGRATIONS_TABLE
 
     component = Component("database", "Veritabanı", required=True)
     url = make_url(settings.DATABASE_URL)
@@ -255,14 +256,12 @@ async def check_database(db: AsyncSession) -> Component:
     component.latency_ms = _elapsed_ms(started)
 
     version = None
-    for table in ("aifactory_schema_migrations", "devcloud_schema_migrations"):
-        try:
-            version = (
-                await db.execute(text(f"SELECT MAX(version) FROM {table}"))
-            ).scalar_one_or_none()
-            break
-        except Exception:  # noqa: BLE001 - a missing table reads as "unknown version"
-            await _rollback(db)
+    try:
+        version = (
+            await db.execute(text(f"SELECT MAX(version) FROM {MIGRATIONS_TABLE}"))
+        ).scalar_one_or_none()
+    except Exception:  # noqa: BLE001 - a missing table reads as "unknown version"
+        await _rollback(db)
     component.details["schema_version"] = version
     component.details["expected_schema_version"] = CURRENT_SCHEMA_VERSION
     if version != CURRENT_SCHEMA_VERSION:

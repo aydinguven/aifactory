@@ -498,8 +498,26 @@ If that script is missing, the new release was already staged; use
 
 Backups contain checksummed members and are written mode 0600 because they
 include secrets. PostgreSQL backups use custom-format pg_dump; SQLite uses its
-online backup API. Restore stops services, verifies every member, restores
-state, reapplies migrations, and starts services.
+online backup API. Restore stops services, verifies every member, replaces the
+application tables, restores state, reapplies migrations, and starts services.
+A backup from before 3.60.0 can be restored on a newer release.
+
+### Updating to 3.60.0 (table names)
+
+Migration 44 renames every table to `t_...` and every index to `x_...` and drops
+the foreign keys. Data is not copied on PostgreSQL, so it takes seconds. Workers
+need no change. Before the update, find reports or scripts that read the
+database directly: `users` is now `t_users`, and so on.
+
+If the update fails, the installer gives the tables their old names back before
+it starts the previous release. Do not start an older release by hand on an
+upgraded database: it would create empty tables under the old names. To go back
+later, restore the pre-update backup.
+
+After the update, the schema version is 44 and no row may point to nothing:
+
+    sudo podman exec aifactory-controller python -m app.migrations check
+    sudo podman exec aifactory-controller python -m app.migrations references
 
 Uninstall preserves configuration, releases, database, and workspaces by
 default. The purge option permanently removes managed data after a typed

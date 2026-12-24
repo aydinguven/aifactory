@@ -10,7 +10,7 @@ from app.jupyter_ai import default_model_catalog_json
 class JupyterAiSettings(Base):
     """Singleton controller-managed Jupyter AI gateway configuration."""
 
-    __tablename__ = "jupyter_ai_settings"
+    __tablename__ = "t_jupyter_ai_settings"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
     enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)

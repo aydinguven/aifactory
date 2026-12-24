@@ -1,7 +1,8 @@
-from sqlalchemy import Boolean, ForeignKey, Integer, String, Text
+from sqlalchemy import Boolean, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base
+from app.references import references
 
 
 class MlflowSettings(Base):
@@ -11,11 +12,11 @@ class MlflowSettings(Base):
     requests always use the singleton admin-managed server policy.
     """
 
-    __tablename__ = "mlflow_settings"
+    __tablename__ = "t_mlflow_settings"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     user_id: Mapped[int | None] = mapped_column(
-        ForeignKey("users.id", ondelete="CASCADE"),
+        Integer, info=references("t_users", "CASCADE"),
         unique=True,
         index=True,
         nullable=True,

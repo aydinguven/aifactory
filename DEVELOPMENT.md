@@ -13,6 +13,7 @@
 
 | Owner | Status | Branch | Task | Next step |
 |---|---|---|---|---|
+| Unassigned | Pending | `db-standards` | 3.60.0: corporate database standard (`t_` tables, `x_` indexes, no foreign keys, functions or triggers; migration 44) for the bundled PostgreSQL | Merge, tag `v3.60.0`, check that nothing else reads the database by the old table names, then update the controller (workers need no update) and run the two checks in `INSTALL.md` "Updating to 3.60.0". Open with the DBAs: `t_users` or `tusers`, and whether primary key and unique indexes need `x_` too |
 | Aydin | Pending | `feat/aifactory-names-r2` | 3.50.1: switch the names 3.49.x kept (bundles, workspace image tags, session cookie, migrations table via migration 39, GHCR and repo URL); remove the old-path symlinks. Controller and worker are on 3.49.2; repo renamed to `aydinguven/aifactory` | Merge, tag `v3.50.1`, make the new GHCR package `ghcr.io/aydinguven/aifactory` public, update the controller, then the worker |
 | Aydin | Pending | `main` | 3.29.2 rollout (3.29.0 and 3.29.1 never published; 3.29.1 and 3.29.2 add only image build fixes): GenAI auto-provisioning at AD login with an admin switch (migration 38, PR #88); toggle switches for on/off settings (PR #89); quieter Ports panel and Kilo telemetry off (PRs #86, #87); simpler navigation and text fit (PR #90); reopenable deployment and release logs (PR #91) | Back up the database (migration 38 adds `genai_settings.auto_provision_directory_users`, on by default), then update IDMVAIFACT1; workers need no update. Import `vscode-kilo-3.29.2` and `vscode-cuda-3.29.2` under Admin > Workspace Image'ları; Kilo Code workspaces are recreated once on their next start. Check Admin > Entegrasyonlar > GenAI: the auto-provision switch is on (untick it to keep opt-in). Log in as an AD user and check that the LiteLLM user and a `-workspace` key exist. In a Kilo Code workspace the Ports panel should list only app ports. Open MLflow > Deployment'lar and press Günlük on a release |
 | Aydin | Pending | `main` | 3.28.0 rollout: IDM/ODM datacenter placement removed (migration 37, PR #82); new workspaces open the IDE in a new tab and the Kilo Code images ship Python/Jupyter extensions (PR #83); skill library list layout (PR #84) | Back up the database (migration 37 drops the datacenter columns), then update IDMVAIFACT1; workers need no update. Import `vscode-kilo-3.28.0` and `vscode-cuda-3.28.0` under Admin > Workspace Image'ları; Kilo Code workspaces move to the new image when recreated. Check that Admin > Worker'lar shows only Yerleşim Etiketleri, that creating a workspace keeps the AI Factory tab open, and that the Python, Jupyter, basedpyright and Ruff extensions are listed |
@@ -34,6 +35,13 @@
 | Aydin | Pending | `main` | 3.12.0 rollout | Update IDMVAIFACT1 and workers, set `TCMB_Standard_User` + priority in Admin > GenAI, then create a workspace as a GenAI user and check the key in LiteLLM |
 
 ## Decisions
+
+- 2026-12-24 (3.60.0, migration 44): the schema follows the corporate database standard; rules in `AGENTS.md`.
+  - **References in code** (`app/references.py`): the 20 foreign keys became `info=references(...)` on the column. Session events check them at flush, on every ORM session, so call sites did not change. Violations are an `IntegrityError` as before. The parent row is locked with `FOR KEY SHARE`, the lock PostgreSQL's own foreign keys take, so a delete and a new reference cannot both succeed.
+  - **Not covered**: SQL written by hand and Core statements. ORM bulk `delete()` on a referenced table raises. `python -m app.migrations references` lists orphans.
+  - **Upgrade**: a database with the old names runs migrations 1-43 on those names (a copy of the current metadata without prefixes supplies missing tables), then 44 renames in the same transaction. An empty database is created directly at 44. SQLite cannot drop a foreign key, so its tables are copied.
+  - **Rollback**: the container migrates when it starts, so a later failure used to leave the previous release on a newer schema. That was harmless while migrations only added things; now the old release would start empty. The installer therefore renames the tables back (`schema_names.revert_script`) before it starts a release without `app/schema_names.py`.
+  - **Restore**: the current tables are dropped first, because `pg_restore --clean` only drops what the archive holds. On the bundled PostgreSQL container it now also passes `--role aifactory`; before, restored tables belonged to `postgres` and the application got "permission denied".
 
 - 2026-12-21 (migration 43, not released): the Kubernetes target of the MLflow deploy modal has a **Yayın türü** choice, Release Candidate (Test) or Release (Prod), sent to Bamboo as `pkg.target=RC` / `RL`.
   - Stored in `mlflow_image_releases.target`, so a retry or a controller restart sends the same value. Required by the API; the modal always opens on RC.
@@ -241,6 +249,10 @@
 
 ## Validation
 
+- 2026-12-24 (`db-standards`, migration 44): suite 604 passed, 2 skipped with PostgreSQL 16 (the skips are the concurrency test on SQLite). Scratch checks (not committed):
+  - A 3.59.1 PostgreSQL database with rows in all 37 tables, owned by a role without superuser rights: after the upgrade the data is identical and `pg_dump --schema-only` equals that of a new installation.
+  - The same database through the installer's own backup, rename-back and restore code, with `podman` replaced by a script that runs the commands on that server: 3.59.1 accepts the renamed-back database, and the 3.59.1 backup restores over schema 44. Real Podman and systemd were not part of this check.
+  - A database cut back to version 15 upgrades to the same indexes and constraints. A failure inside migration 44 leaves the old names in place.
 - 2026-10-23 (`feat/kilo-code`): suite 402 passed, 3 skipped (Linux, Python 3.11). Scratch checks (not committed):
   - The real `bin/kilo` 7.8.17 from the pinned VSIX resolves the rendered `kilo.jsonc` with `kilo debug config`: provider with `reasoningEffort`, both MCP servers, skills URLs, `instructions` and `indexing`. It also exits 0 on an invalid config, so the smoke test asserts that the MCP servers appear in its output.
   - `LocalMCP.sh` against a fake catalog: initialize, `install_items` (skill and rule, Bearer token sent, `kilo.jsonc` created), refusal of an already installed item, and `open_catalog` twice in a row registering one page.
@@ -329,6 +341,7 @@ Earlier handoff:
 
 ## Session log
 
+- 2026-12-24: Built 3.60.0 on `db-standards` (corporate database standard, migration 44); not merged or released.
 - 2026-12-21 (3.59.1): the v3.58.3 and v3.59.0 release runs failed in the browser image build with "the reproducer no longer fails". Debian has not fixed CVE-2026-6653: Git had stripped 7 carriage returns from `cve-2026-6653-poc.xml` when it was committed, so it no longer triggered the bug. The original bytes (Launchpad bug 2141260, `min1.xml`) are restored, `.gitattributes` marks the file binary and a test checks its SHA-256. Neither release was published; 3.59.1 carries their changes.
 - 2026-12-10: browser image's libxml2 rebuilt with Ubuntu's CVE-2026-6653 patch (supersedes the "not reachable" note in the entry below). Checked: the reproducer's use-after-free under AddressSanitizer before the patch and none after; under Valgrind, the library installed in the built image parses the reproducer with no errors while Debian's stock deb13u3 package gives invalid reads; `testapi` and `testrecurse` pass, openbox loads the rebuilt library, Chromium and the noVNC page start, and Trivy with the OpenVEX file finds no critical and nothing fixable.
 - 2026-12-10: uv built from source with reqsign 0.21 (rsa 0.9.10 -> 0.10.0) in the Jupyter and VS Code images; VS Code's markdown-math extension rebuilt with KaTeX 0.18.2. The browser image's libxml2 critical is not reachable from web content (Chromium does not link it) and has no trixie fix; documented in Known issues. Fixable findings left: none apart from the documented false positives.

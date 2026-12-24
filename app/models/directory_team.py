@@ -20,7 +20,7 @@ class DirectoryTeam(Base):
     whose members have never logged in. Every sync replaces all rows.
     """
 
-    __tablename__ = "directory_teams"
+    __tablename__ = "t_directory_teams"
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     team_key: Mapped[str] = mapped_column(String(255), unique=True, index=True, nullable=False)

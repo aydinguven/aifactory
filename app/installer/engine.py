@@ -25,7 +25,7 @@ from app.installer.models import (
     RegistryMode,
     UpdateSourceType,
 )
-from app.installer.backup import create_backup, restore_backup
+from app.installer.backup import create_backup, restore_backup, run_database_sql
 from app.installer.layout import CURRENT, LEGACY, current_env_key
 from app.installer.progress import DEFAULT_QUEUE_ROOT, ProgressReporter
 from app.installer.platform import (
@@ -39,6 +39,7 @@ from app.installer.platform import (
 )
 from app.installer.state import InstallationState
 from app.platform_release import load_platform_release
+from app.schema_names import MIGRATIONS_TABLE, revert_script
 
 if TYPE_CHECKING:  # pragma: no cover
     from app.installer.legacy_layout import LegacyMigration
@@ -163,6 +164,8 @@ class InstallerEngine:
         self.release_version = self._source_version()
         self.release_id = self._source_release_id()
         self.previous_release: Path | None = None
+        # Set once the new controller may have migrated the database.
+        self.controller_restarted = False
         self.migration_applied = False
         # Set while a devcloud host moves to the new names from inside the
         # still running devcloud updater (see LegacyMigration).
@@ -562,7 +565,9 @@ class InstallerEngine:
                 *([migration.finish_step()] if migration else []),
             ],
             on_failure=(
-                migration.undo if migration else lambda: self._rollback_update(config)
+                (lambda: self._undo_migration(config, migration))
+                if migration
+                else lambda: self._rollback_update(config)
             ),
             progress=self.progress,
         )
@@ -1444,6 +1449,64 @@ class InstallerEngine:
         if progress is not None:
             progress.detail(text)
 
+    def _restore_previous_schema(self, config: InstallConfig) -> None:
+        """Give the tables their old names back for a release before 3.60.0.
+
+        The controller image migrates the database when it starts, so an
+        update can fail after the renaming. An older release would not find
+        its tables, create empty ones and start without any data.
+        """
+        previous = self.previous_release
+        if (
+            self.runner.dry_run
+            or not config.containerized_controller
+            or not self.controller_restarted
+            or previous is None
+            or (previous / "app" / "schema_names.py").exists()
+        ):
+            return
+        self.runner.run(["systemctl", "stop", "aifactory-controller.service"], check=False)
+        if config.database_mode == DatabaseMode.BUNDLED_POSTGRESQL:
+            self.runner.run(["systemctl", "restart", "aifactory-postgresql.service"], check=False)
+
+        def execute(script: str) -> str:
+            return run_database_sql(
+                script, config=config, host_path=self.host_path, runner=self.runner
+            )
+
+        listing = (
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+            if config.database_mode == DatabaseMode.SQLITE
+            else "SELECT table_name FROM information_schema.tables "
+            "WHERE table_schema = current_schema()"
+        )
+        for attempt in range(30):
+            try:
+                tables = execute(listing).split()
+                break
+            except InstallerError:
+                # The database may still be starting.
+                if attempt == 29:
+                    raise
+                self._report_detail(f"Veritabanı bekleniyor ({attempt + 1}/30)")
+                time.sleep(2)
+        if MIGRATIONS_TABLE not in tables:
+            return
+        try:
+            execute(revert_script())
+        except InstallerError as exc:
+            raise InstallerError(
+                "The previous release was not started: the database tables could not be "
+                "renamed back for it. Restore the pre-update backup from "
+                f"/var/lib/aifactory/backups. {exc}"
+            ) from exc
+
+    def _undo_migration(self, config: InstallConfig, migration: LegacyMigration) -> None:
+        # A committed move is only missing its cleanup: the update stays.
+        if migration.journal.data.get("state") != "committed":
+            self._restore_previous_schema(config)
+        migration.undo()
+
     def _rollback_update(self, config: InstallConfig) -> None:
         """Restore the previous release link and its rendered service units."""
         previous = self.previous_release
@@ -1457,6 +1520,9 @@ class InstallerEngine:
         )
         previous_engine._install_services(config)
         previous_engine._install_ingress(config, apply_initial=False)
+        # After the old units are back (the new database unit may be what
+        # failed), before the old controller starts.
+        self._restore_previous_schema(config)
         previous_engine._restart_services(config)
 
     def _install_python_dependencies(self, config: InstallConfig) -> None:
@@ -2461,6 +2527,7 @@ class InstallerEngine:
         if config.installs_controller:
             if not config.containerized_controller:
                 self.runner.run(["systemctl", "enable", "aifactory-controller.service"])
+            self.controller_restarted = True
             self.runner.run(["systemctl", "restart", "aifactory-controller.service"])
         if config.installs_worker:
             if config.containerized_worker:

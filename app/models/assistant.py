@@ -1,15 +1,16 @@
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String
+from sqlalchemy import Boolean, DateTime, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base
+from app.references import references
 
 
 class AssistantSettings(Base):
     """Singleton policy for the in-app assistant and the MCP endpoint."""
 
-    __tablename__ = "assistant_settings"
+    __tablename__ = "t_assistant_settings"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
     # Side-panel assistant; it calls LiteLLM with each user's workspace key.
@@ -35,11 +36,11 @@ class ApiToken(Base):
     owner, with the owner's current role, limited by ``scope``.
     """
 
-    __tablename__ = "api_tokens"
+    __tablename__ = "t_api_tokens"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     user_id: Mapped[int] = mapped_column(
-        ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
+        Integer, info=references("t_users", "CASCADE"), index=True, nullable=False
     )
     name: Mapped[str] = mapped_column(String(80), nullable=False)
     token_hash: Mapped[str] = mapped_column(

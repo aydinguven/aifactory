@@ -13,7 +13,7 @@ class GenAiSettings(Base):
     leaves the controller. Empty optional defaults mean LiteLLM's own defaults.
     """
 
-    __tablename__ = "genai_settings"
+    __tablename__ = "t_genai_settings"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
     enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)

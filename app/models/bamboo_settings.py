@@ -9,7 +9,7 @@ from app.database import Base
 class BambooSettings(Base):
     """Singleton Bamboo plan queued after each published Kubernetes image release."""
 
-    __tablename__ = "bamboo_settings"
+    __tablename__ = "t_bamboo_settings"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
     enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)

@@ -9,7 +9,7 @@ from app.database import Base
 class LoggingSettings(Base):
     """Singleton logging policy applied by the controller and every worker."""
 
-    __tablename__ = "logging_settings"
+    __tablename__ = "t_logging_settings"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
     # Incremented on every save; workers report the revision they applied.
